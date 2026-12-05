@@ -131,8 +131,8 @@ class RunManager:
         requirement = str(body.get("requirement") or "").strip()
         scenario = str(body.get("scenario") or "")
         llm = str(body.get("llm") or "offline")
-        if llm not in ("offline", "azure"):
-            raise ApiError(400, "llm must be 'offline' or 'azure'")
+        if llm not in cli.LLM_KINDS:
+            raise ApiError(400, "llm must be one of " + ", ".join(cli.LLM_KINDS))
         if requirement:
             problem = cli.free_text_problem(requirement, llm)
             if problem:
@@ -342,7 +342,9 @@ def config(manager: RunManager) -> dict:
             scenarios.append({"id": name, "requirement": cli.load_playbook(name).requirement.strip()})
         except Exception:  # noqa: BLE001 - a broken playbook should not take the UI down
             scenarios.append({"id": name, "requirement": ""})
-    return {"azure_configured": cli.azure_configured(), "azure_vars": list(cli.AZURE_VARS),
+    providers = [{"id": kind, "label": label, "configured": cls.configured(), "env": list(cls.ENV)}
+                 for kind, (cls, label) in cli.PROVIDERS.items()]
+    return {"providers": providers,
             "langfuse": tracing.describe(), "langfuse_enabled": tracing.enabled(), "scenarios": scenarios,
             "shortener_available": (manager.root / "workspace").is_dir(), "active_run": manager.active(),
             "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS}
@@ -477,7 +479,8 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
         raise SystemExit(f"cannot listen on {HOST}:{port} ({err.strerror}); try --port <another port>") from None
     url = f"http://{HOST}:{server.server_address[1]}/"
     print(f"ASDLC web UI on {url}  (local only; Ctrl-C to stop)")
-    print(f"  Azure OpenAI: {'configured' if cli.azure_configured() else 'not configured (offline scenarios only)'}")
+    for kind, (cls, label) in cli.PROVIDERS.items():
+        print(f"  {label + ':':<13} {'configured' if cls.configured() else 'not configured'} (--llm {kind})")
     print(f"  Langfuse:     {tracing.describe()}")
     if open_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()

@@ -2,7 +2,7 @@
 
 Each role returns exactly the JSON contract a real model must return
 (see asdlc/llm.py CONTRACTS). The orchestrator treats both the same way:
-validate the contract, check policy, then act. Swapping in Azure OpenAI
+validate the contract, check policy, then act. Swapping in OpenAI or Azure OpenAI
 changes *who writes* the JSON, not *how it is governed*.
 """
 
@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 
 COMMON_LIMITATIONS = [
     "Offline mode replays reviewed playbook responses: it proves the orchestration and governance, not model "
-    "quality. With --llm azure the same contracts, gates and policies apply to real model output.",
+    "quality. With --llm openai or --llm azure the same contracts, gates and policies apply to real model output.",
     "SQLite + single process: fine for a prototype; production would use Postgres/Azure SQL behind the same "
     "repository interface, and Redis for shared rate-limit/cache state across replicas.",
     "No authentication/authorisation on the management API (assumed to sit behind an API gateway / APIM).",

@@ -3,6 +3,7 @@
 * PlaybookProvider  - deterministic, offline. Replays reviewed responses from a
                       scenario playbook. Default: demos and CI never flake.
 * AzureOpenAIProvider - real model via LangChain AzureChatOpenAI (JSON mode).
+* OpenAIProvider    - real model via the OpenAI API directly (LangChain ChatOpenAI, JSON mode).
 * ResilientLLM      - bounded retries with backoff, then fallback provider.
 
 Every response is validated against a per-role contract before any agent uses
@@ -71,47 +72,87 @@ class PlaybookProvider:
         return result
 
 
-class AzureOpenAIProvider:
-    """Real model: Azure OpenAI through LangChain's AzureChatOpenAI (JSON mode).
+class _ChatJSONProvider:
+    """A LangChain chat model in JSON mode. Retries are left to ResilientLLM (client max_retries=0) so the
+    circuit breaker sees every failure. With Langfuse tracing on, each call is a nested generation."""
+    name = "chat-model"
+    run_name = "call-chat-model"
 
-    Retries are left to ResilientLLM (client max_retries=0) so the circuit breaker
-    sees every failure. With Langfuse tracing on, each call is a nested generation.
-    """
-    name = "azure-openai"
-
-    def __init__(self, endpoint: str, api_key: str, deployment: str, api_version: str = "2024-10-21",
-                 timeout: float = 60.0) -> None:
-        from langchain_openai import AzureChatOpenAI   # imported lazily: offline mode needs no Azure SDK
-        self.deployment = deployment
-        self.chat = AzureChatOpenAI(
-            azure_endpoint=endpoint, api_key=api_key, azure_deployment=deployment, api_version=api_version,
-            temperature=0, timeout=timeout, max_retries=0,
-        ).bind(response_format={"type": "json_object"})
-
-    @classmethod
-    def from_env(cls) -> Optional["AzureOpenAIProvider"]:
-        endpoint, key = os.environ.get("AZURE_OPENAI_ENDPOINT"), os.environ.get("AZURE_OPENAI_API_KEY")
-        deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT")
-        if not (endpoint and key and deployment):
-            return None
-        return cls(endpoint, key, deployment, os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"))
+    def __init__(self, chat, model: str) -> None:
+        self.model = model
+        self.chat = chat.bind(response_format={"type": "json_object"})
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
         import openai
         try:
-            config = {"run_name": "call-azure-openai", "callbacks": tracing.llm_callbacks(),
-                      "metadata": {"role": role, "deployment": self.deployment}}
+            config = {"run_name": self.run_name, "callbacks": tracing.llm_callbacks(),
+                      "metadata": {"role": role, "model": self.model, "provider": self.name}}
             msg = tracing.outside_graph_callbacks(self.chat.invoke, messages(role, payload), config=config)
         except (openai.APITimeoutError, openai.APIConnectionError) as err:
-            raise TransientError(f"azure-openai unreachable: {type(err).__name__}") from None
+            raise TransientError(f"{self.name} unreachable: {type(err).__name__}") from None
         except openai.APIStatusError as err:
             if err.status_code in (408, 429) or err.status_code >= 500:
-                raise TransientError(f"azure-openai HTTP {err.status_code}") from None
-            raise StageError(f"azure-openai HTTP {err.status_code}") from None
+                raise TransientError(f"{self.name} HTTP {err.status_code}") from None
+            raise StageError(f"{self.name} HTTP {err.status_code}") from None
         try:
             return json.loads(msg.content)
         except (TypeError, ValueError):
-            raise StageError("azure-openai returned malformed content") from None
+            raise StageError(f"{self.name} returned malformed content") from None
+
+
+class AzureOpenAIProvider(_ChatJSONProvider):
+    """Real model: Azure OpenAI through LangChain's AzureChatOpenAI (JSON mode)."""
+    name = "azure-openai"
+    run_name = "call-azure-openai"
+    ENV = ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT")
+
+    def __init__(self, endpoint: str, api_key: str, deployment: str, api_version: str = "2024-10-21",
+                 timeout: float = 60.0) -> None:
+        from langchain_openai import AzureChatOpenAI   # imported lazily: offline mode needs no SDK
+        self.deployment = deployment
+        super().__init__(AzureChatOpenAI(azure_endpoint=endpoint, api_key=api_key, azure_deployment=deployment,
+                                         api_version=api_version, temperature=0, timeout=timeout, max_retries=0),
+                         deployment)
+
+    @classmethod
+    def configured(cls) -> bool:
+        return all(os.environ.get(v) for v in cls.ENV)
+
+    @classmethod
+    def from_env(cls) -> Optional["AzureOpenAIProvider"]:
+        if not cls.configured():
+            return None
+        return cls(os.environ["AZURE_OPENAI_ENDPOINT"], os.environ["AZURE_OPENAI_API_KEY"],
+                   os.environ["AZURE_OPENAI_DEPLOYMENT"], os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"))
+
+
+class OpenAIProvider(_ChatJSONProvider):
+    """Real model: the OpenAI API directly, through LangChain's ChatOpenAI (JSON mode).
+
+    OPENAI_API_KEY (required), OPENAI_MODEL (default below), OPENAI_BASE_URL (optional: a proxy or an
+    OpenAI-compatible endpoint). No temperature is sent: current OpenAI reasoning models only accept the default.
+    """
+    name = "openai"
+    run_name = "call-openai"
+    ENV = ("OPENAI_API_KEY",)
+    DEFAULT_MODEL = "gpt-6.2-sol"
+
+    def __init__(self, api_key: str, model: str = DEFAULT_MODEL, base_url: Optional[str] = None,
+                 timeout: float = 120.0) -> None:
+        from langchain_openai import ChatOpenAI        # imported lazily: offline mode needs no SDK
+        kwargs = {"base_url": base_url} if base_url else {}
+        super().__init__(ChatOpenAI(model=model, api_key=api_key, timeout=timeout, max_retries=0, **kwargs), model)
+
+    @classmethod
+    def configured(cls) -> bool:
+        return bool(os.environ.get("OPENAI_API_KEY"))
+
+    @classmethod
+    def from_env(cls) -> Optional["OpenAIProvider"]:
+        if not cls.configured():
+            return None
+        return cls(os.environ["OPENAI_API_KEY"], os.environ.get("OPENAI_MODEL") or cls.DEFAULT_MODEL,
+                   os.environ.get("OPENAI_BASE_URL") or None)
 
 
 class OutageProvider:

@@ -1,8 +1,8 @@
 """Command line interface.
 
   python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
-                                 [--answers FILE] [--fault KIND] [--llm offline|azure]
-  python -m asdlc run --requirement TEXT --llm azure [--workspace DIR] ...   # free-text requirement
+                                 [--answers FILE] [--fault KIND] [--llm offline|azure|openai]
+  python -m asdlc run --requirement TEXT --llm openai|azure [--workspace DIR] ...   # free-text requirement
   python -m asdlc ui [--port 8765]                       # local web UI on 127.0.0.1
   python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
   python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +29,7 @@ from .approvals import ApprovalGateway
 from .audit import AuditLog
 from .context import RunContext
 from .engine import Engine
-from .llm import AzureOpenAIProvider, OutageProvider, PlaybookProvider, ResilientLLM
+from .llm import AzureOpenAIProvider, OpenAIProvider, OutageProvider, PlaybookProvider, ResilientLLM
 from .metrics import Metrics, update_history
 from .policy import Policy
 from .sdlc import build_graph
@@ -41,11 +40,22 @@ FAULTS = ["flaky-tests", "llm-outage", "bad-patch", "secret-leak"]
 SCENARIOS = ["greenfield", "brownfield", "ambiguous"]
 CUSTOM = "custom"                     # free-text requirement (playbooks/custom.py)
 MAX_REQUIREMENT_CHARS = 8000
-AZURE_VARS = ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT")
+# real model providers: --llm value -> (provider class, display name)
+PROVIDERS = {"openai": (OpenAIProvider, "OpenAI"), "azure": (AzureOpenAIProvider, "Azure OpenAI")}
+LLM_KINDS = ["offline", *PROVIDERS]
+
+
+def provider_configured(kind: str) -> bool:
+    return kind in PROVIDERS and PROVIDERS[kind][0].configured()
 
 
 def azure_configured() -> bool:
-    return all(os.environ.get(v) for v in AZURE_VARS)
+    return provider_configured("azure")
+
+
+def missing_env_message(kind: str) -> str:
+    cls, label = PROVIDERS[kind]
+    return f"--llm {kind} ({label}) needs " + ", ".join(cls.ENV) + " in the environment"
 
 
 def free_text_problem(requirement: str, llm: str, fault: str | None = None) -> str | None:
@@ -54,11 +64,11 @@ def free_text_problem(requirement: str, llm: str, fault: str | None = None) -> s
         return "the requirement is empty"
     if len(requirement) > MAX_REQUIREMENT_CHARS:
         return f"the requirement is longer than {MAX_REQUIREMENT_CHARS} characters"
-    if llm != "azure":
-        return ("a free-text requirement needs --llm azure: offline mode only replays the reviewed responses "
-                "of the built-in scenarios (greenfield, brownfield, ambiguous)")
-    if not azure_configured():
-        return "--llm azure needs " + ", ".join(AZURE_VARS) + " in the environment"
+    if llm not in PROVIDERS:
+        return ("a free-text requirement needs a real model (--llm openai or --llm azure): offline mode only "
+                "replays the reviewed responses of the built-in scenarios (greenfield, brownfield, ambiguous)")
+    if not provider_configured(llm):
+        return missing_env_message(llm)
     if fault:
         return "fault drills are only available for the built-in scenarios"
     return None
@@ -76,13 +86,12 @@ def build_llm(kind: str, playbook, fault: str | None, free_text: bool = False):
     offline = PlaybookProvider(playbook)
     if fault == "llm-outage":
         return ResilientLLM(OutageProvider(), fallback=offline, max_retries=2)
-    if kind == "azure":
-        azure = AzureOpenAIProvider.from_env()
-        if azure is None:
-            raise SystemExit("--llm azure needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT "
-                             "(and: pip install -r requirements.txt)")
+    if kind in PROVIDERS:
+        model = PROVIDERS[kind][0].from_env()
+        if model is None:
+            raise SystemExit(missing_env_message(kind) + " (and: pip install -r requirements.txt)")
         # a free-text requirement has no reviewed offline answer to fall back to: fail safely instead
-        return ResilientLLM(azure, fallback=None if free_text else offline, max_retries=2)
+        return ResilientLLM(model, fallback=None if free_text else offline, max_retries=2)
     return ResilientLLM(offline, fallback=None, max_retries=0)
 
 
@@ -163,15 +172,15 @@ def main(argv=None) -> int:
     r.add_argument("scenario", nargs="?", choices=SCENARIOS + [CUSTOM],
                    help="built-in scenario; omit (or 'custom') with --requirement")
     req = r.add_mutually_exclusive_group()
-    req.add_argument("--requirement", help="free-text requirement (needs --llm azure)")
-    req.add_argument("--requirement-file", help="read the free-text requirement from a file (needs --llm azure)")
+    req.add_argument("--requirement", help="free-text requirement (needs --llm openai or --llm azure)")
+    req.add_argument("--requirement-file", help="read the free-text requirement from a file (needs a real model)")
     r.add_argument("--workspace", default=str(ROOT / "workspace"))
     r.add_argument("--run-id")
     r.add_argument("--approvals", help="pre-approval JSON (unattended demo/CI)")
     r.add_argument("--interactive", action="store_true", help="ask for approvals in the terminal")
     r.add_argument("--answers", help="JSON file with answers to clarification questions")
     r.add_argument("--fault", choices=FAULTS)
-    r.add_argument("--llm", choices=["offline", "azure"], default="offline")
+    r.add_argument("--llm", choices=LLM_KINDS, default="offline")
 
     for name in ("resume", "revise"):
         s = sub.add_parser(name)

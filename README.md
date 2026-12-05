@@ -12,8 +12,8 @@ protection). The interesting part is the **orchestrator** in `asdlc/`, which run
 retries, rollback and a tamper-evident audit log.
 
 - Runs fully **offline** by default (deterministic, reviewed "playbook" responses, no API keys).
-- Can use a real model through **Azure OpenAI** (`--llm azure`), including for **requirements you type
-  yourself** (`--requirement "..."`).
+- Can use a real model through **OpenAI** (`--llm openai`) or **Azure OpenAI** (`--llm azure`), including
+  for **requirements you type yourself** (`--requirement "..."`).
 - A simple local **web UI** (`python -m asdlc ui`): type a requirement, watch the stages, approve or deny
   checkpoints, read the artifacts.
 - Optional tracing with **Langfuse**.
@@ -21,7 +21,7 @@ retries, rollback and a tamper-evident audit log.
 
 Contents: [Quick start](#quick-start) · [How it works](#how-it-works) · [Repository map](#repository-map) ·
 [Setup and configuration](#setup-and-configuration) · [Running](#running-the-orchestrator) · [Web UI](#web-ui) ·
-[Scenarios and fault drills](#scenarios-and-fault-drills) · [Azure OpenAI](#using-a-real-model-azure-openai) ·
+[Scenarios and fault drills](#scenarios-and-fault-drills) · [OpenAI / Azure OpenAI](#using-a-real-model-openai-or-azure-openai) ·
 [Langfuse](#tracing-with-langfuse-optional) · [Tests](#tests) · [CI/CD](#cicd-and-the-dev-environment) ·
 [Further reading](#further-reading)
 
@@ -68,7 +68,7 @@ flowchart LR
     L[Audit log + metrics]
   end
   AG[Agents<br/>asdlc/agents/]
-  M[LLM<br/>offline playbook or Azure OpenAI]
+  M[LLM<br/>offline playbook, OpenAI or Azure OpenAI]
   W[(workspace/<br/>URL shortener)]
   E --> AG -- JSON contracts --> M
   AG -- edit sets --> P -- validated edits --> W
@@ -144,7 +144,7 @@ codebase_analysis ---------------------/                                        
 |---|---|
 | `demo.py` | Runs the whole story end to end: 3 scenarios, human approvals, a re-plan, 4 fault drills, audit verification and metrics. `--quick` runs only the scenarios. |
 | `requirements.txt` | Runtime dependencies: `langgraph`, `langchain-openai`, `langfuse`. |
-| `.env.example` | Template for Azure OpenAI and Langfuse variables. Copy to `.env` (gitignored). |
+| `.env.example` | Template for OpenAI, Azure OpenAI and Langfuse variables. Copy to `.env` (gitignored). |
 | `.gitignore` | Ignores `runs/`, `workspace_faults/`, `ui_workspaces/`, SQLite files, `.env` and `.env.*` (except the example). |
 | `.gitleaks.toml` | Secret-scan config for CI; allowlists only the two deliberately fake keys used by tests and the `secret-leak` drill. |
 | `ruff.toml` | Lint config for CI, limited to real-bug rules (syntax errors, undefined names, unused imports). |
@@ -160,7 +160,7 @@ codebase_analysis ---------------------/                                        
 | `graph.py` | Data model for the stage graph (`Stage`, `Gate`, `Graph`) with validation and cycle checks, plus `task_dag` for turning plan tasks into parallel waves (adds edges when two tasks touch the same file). |
 | `sdlc.py` | Builds the standard SDLC graph above, and the optional `change_review` / `threat_model` stages. |
 | `context.py` | Shared run context: stage outputs, decision lineage (`ctx.decide(..., based_on=[...])`), artifacts, input fingerprints and the error types (`StageError`, `TransientError`, `PolicyViolation`). |
-| `llm.py` | LLM providers behind one interface: `PlaybookProvider` (offline), `AzureOpenAIProvider` (LangChain `AzureChatOpenAI`, JSON mode), `OutageProvider` (fault drill) and `ResilientLLM` (retries, circuit breaker, fallback). Validates every response against per-role JSON `CONTRACTS`. |
+| `llm.py` | LLM providers behind one interface: `PlaybookProvider` (offline), `OpenAIProvider` (LangChain `ChatOpenAI`, JSON mode), `AzureOpenAIProvider` (LangChain `AzureChatOpenAI`, JSON mode), `OutageProvider` (fault drill) and `ResilientLLM` (retries, circuit breaker, fallback). Validates every response against per-role JSON `CONTRACTS`. |
 | `policy.py` | Loads `policy/policy.json` and checks every proposed edit *before* it is written: block / approval / warn rules, forbidden and protected paths, change-size limits, dependency allowlist. |
 | `approvals.py` | Human approval gateway: interactive (terminal) or file-based (`runs/<id>/approvals.json` + optional pre-approval file). Approvals are bound to the evidence they were given for. |
 | `audit.py` | Append-only, hash-chained audit log (`runs/<id>/audit.jsonl`). Editing or deleting any line breaks the chain; `verify()` reports the first bad record. |
@@ -183,7 +183,7 @@ codebase_analysis ---------------------/                                        
 ### `playbooks/` - offline LLM responses
 
 A playbook is a deterministic stand-in for the model. Each role returns exactly the JSON contract a real model
-must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how it is governed*.
+must return, so swapping in OpenAI or Azure OpenAI changes *who writes* the JSON, not *how it is governed*.
 
 | File | Purpose |
 |---|---|
@@ -191,7 +191,7 @@ must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how
 | `greenfield.py` | Scenario 1: build the URL shortener from an empty workspace. |
 | `brownfield.py` | Scenario 2: add link expiry, fix the duplicate-alias 500 error, refactor the repository layer. |
 | `ambiguous.py` | Scenario 3: "Make the short links safer and faster." Assumptions, defaults, and revised answers. |
-| `custom.py` | Free-text requirements (`--requirement`). Has no offline answers: every role goes to Azure OpenAI, with no playbook fallback. |
+| `custom.py` | Free-text requirements (`--requirement`). Has no offline answers: every role goes to the real model (OpenAI or Azure OpenAI), with no playbook fallback. |
 | `greenfield_files/` | Source templates the greenfield playbook writes: the v1.0 `shortener/` package, its tests and `openapi.yaml`. |
 
 ### `policy/` - guardrails as data
@@ -214,7 +214,8 @@ must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how
 |---|---|
 | `test_orchestrator.py` | Unit tests for the graph, audit chain, policy engine, workspace edits, engine (retries, rollback, approvals) and LLM resilience. |
 | `test_e2e.py` | Runs the real SDLC graph through the CLI in a temporary workspace. |
-| `test_free_text.py` | `--requirement`: refused offline or without Azure settings; a full governed run with a fake model; a model outage fails safely. |
+| `test_free_text.py` | `--requirement`: refused offline or without model settings; full governed runs with a fake OpenAI and Azure model; a model outage fails safely. |
+| `test_llm_providers.py` | OpenAI and Azure providers: settings from the environment, JSON mode, no temperature for OpenAI, error mapping (retry vs stop). No network. |
 | `test_web_ui.py` | The web UI's API and local-only guards, and a real greenfield run started and approved through it. |
 
 ### `workspace/` - the URL shortener (agent output)
@@ -272,7 +273,7 @@ snapshots for rollback) and `artifacts/` (spec, design, plan, test reports, `99_
 
 1. Install Python 3.11 or newer and run `pip install -r requirements.txt` (a virtualenv is recommended).
 2. For offline mode, you are done. No keys are needed.
-3. For Azure OpenAI or Langfuse, copy the template and fill it in:
+3. For OpenAI, Azure OpenAI or Langfuse, copy the template and fill it in:
 
    ```bash
    cp .env.example .env          # .env is gitignored
@@ -282,6 +283,9 @@ snapshots for rollback) and `artifacts/` (spec, design, plan, test reports, `99_
 
 | Variable | Used for |
 |---|---|
+| `OPENAI_API_KEY` | OpenAI API key (`--llm openai`) |
+| `OPENAI_MODEL` | OpenAI model, default `gpt-6.2-sol` |
+| `OPENAI_BASE_URL` | Optional proxy or OpenAI-compatible endpoint (default: api.openai.com) |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource URL, e.g. `https://<resource>.openai.azure.com` |
 | `AZURE_OPENAI_API_KEY` | Azure OpenAI key (prefer Managed Identity in production) |
 | `AZURE_OPENAI_DEPLOYMENT` | Model deployment name, e.g. `gpt-4o` |
@@ -302,7 +306,7 @@ snapshots for rollback) and `artifacts/` (spec, design, plan, test reports, `99_
 python -m asdlc run <greenfield|brownfield|ambiguous> [--workspace DIR] [--approvals FILE]
                     [--interactive] [--answers FILE] [--run-id ID]
                     [--fault flaky-tests|llm-outage|bad-patch|secret-leak]
-                    [--llm offline|azure]
+                    [--llm offline|openai|azure]
 python -m asdlc approve <run> <checkpoint> --by NAME [--deny] [--note TEXT]
 python -m asdlc resume  <run>                  # continue after a safe stop
 python -m asdlc revise  <run> --answers FILE   # human changes an upstream answer -> re-plan
@@ -311,7 +315,7 @@ python -m asdlc status <run>                   # stage-by-stage status of a run
 python -m asdlc verify-audit <run>             # check the hash chain
 python -m asdlc metrics                        # reliability metrics across runs
 python -m asdlc graph                          # print the compiled graph as Mermaid
-python -m asdlc run --requirement TEXT --llm azure [--workspace DIR]   # free-text requirement
+python -m asdlc run --requirement TEXT --llm openai [--workspace DIR]  # free-text requirement (or --llm azure)
 python -m asdlc ui [--port 8765] [--no-browser]                       # local web UI
 ```
 
@@ -329,18 +333,19 @@ cat runs/bf-1/artifacts/99_engineering_summary.md
 Exit codes for `run`, `resume` and `revise`: `0` completed, `2` anything else (safe-stopped for an approval,
 blocked by policy, or failed). Check `python -m asdlc status <run>` for the reason.
 
-### Your own requirement (needs Azure OpenAI)
+### Your own requirement (needs OpenAI or Azure OpenAI)
 
 ```bash
-python -m asdlc run --llm azure --workspace /tmp/my-shortener \
+python -m asdlc run --llm openai --workspace /tmp/my-shortener \
     --requirement "Add GET /api/v1/links that lists the 20 most recent links, newest first."
 # or: --requirement-file my-requirement.txt
 ```
 
 Offline mode cannot do this: it only replays the reviewed answers of the three built-in scenarios, so the CLI
-refuses a typed requirement without `--llm azure` and the `AZURE_OPENAI_*` variables. The model's output goes
+refuses a typed requirement without `--llm openai` (and `OPENAI_API_KEY`) or `--llm azure` (and the
+`AZURE_OPENAI_*` variables). The model's output goes
 through the same contracts, policy checks, gates, tests and approvals as any scenario. There is no offline
-fallback for typed requirements: if Azure is unreachable the run stops safely instead of replaying an
+fallback for typed requirements: if the model is unreachable the run stops safely instead of replaying an
 unrelated scenario. The agents still assume the URL shortener's layout (`tests/unit`, `tests/integration`,
 `openapi.yaml`, the policy in `policy/`), so start from a copy of `workspace/` (as above, `cp -r workspace
 /tmp/my-shortener`) or from a greenfield run's output.
@@ -350,12 +355,12 @@ unrelated scenario. The agents still assume the URL shortener's layout (`tests/u
 ## Web UI
 
 ```bash
-set -a; source .env; set +a      # optional: Azure OpenAI and Langfuse keys, from the environment only
+set -a; source .env; set +a      # optional: OpenAI / Azure OpenAI and Langfuse keys, from the environment only
 python -m asdlc ui               # opens http://127.0.0.1:8765 (--port to change, --no-browser to skip)
 ```
 
-- **Type a requirement** (needs Azure OpenAI) or pick a **built-in scenario** (works offline).
-- **Model:** offline playbook or Azure OpenAI. The header shows whether Azure and Langfuse are configured.
+- **Type a requirement** (needs OpenAI or Azure OpenAI) or pick a **built-in scenario** (works offline).
+- **Model:** offline playbook, OpenAI or Azure OpenAI. The header shows which are configured, and Langfuse.
 - **Workspace:** a fresh copy of the URL shortener in `workspace/` (the default; the original is never
   touched), a new empty folder (greenfield), or the workspace of an earlier run, so scenarios can build on
   each other (greenfield, then brownfield, then ambiguous). New folders go under `ui_workspaces/` (gitignored).
@@ -398,7 +403,21 @@ Keys are read from the environment only; the UI never asks for or stores one.
 
 ---
 
-## Using a real model (Azure OpenAI)
+## Using a real model (OpenAI or Azure OpenAI)
+
+**OpenAI directly:**
+
+```bash
+export OPENAI_API_KEY=sk-...
+export OPENAI_MODEL=gpt-6.2-sol        # optional; this is the default
+python -m asdlc run brownfield --llm openai
+```
+
+The call goes through LangChain's `ChatOpenAI` (`langchain-openai`) in JSON mode. No temperature is sent,
+because current OpenAI reasoning models only accept the default. `OPENAI_BASE_URL` points it at a proxy or an
+OpenAI-compatible endpoint.
+
+**Azure OpenAI:**
 
 ```bash
 export AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com
@@ -407,9 +426,11 @@ export AZURE_OPENAI_DEPLOYMENT=gpt-4o
 python -m asdlc run brownfield --llm azure
 ```
 
-The call goes through LangChain's `AzureChatOpenAI` (`langchain-openai`) in JSON mode. Model output must match
-the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same policy checks, gates and
-approvals as offline mode. If Azure is down: retries -> circuit breaker -> offline playbook fallback.
+The call goes through LangChain's `AzureChatOpenAI` in JSON mode, with temperature 0.
+
+Either way, model output must match the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the
+same policy checks, gates and approvals as offline mode. If the model is down: retries -> circuit breaker ->
+offline playbook fallback for the built-in scenarios; typed requirements stop safely instead.
 
 ---
 
@@ -422,7 +443,7 @@ export LANGFUSE_PUBLIC_KEY=pk-lf-...
 export LANGFUSE_SECRET_KEY=sk-lf-...
 export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # your region or self-hosted URL
 export LANGFUSE_TRACING_ENVIRONMENT=development       # optional
-python -m asdlc run brownfield --llm azure
+python -m asdlc run brownfield --llm openai
 ```
 
 Each `run`, `resume` or `revise` is one trace:
@@ -432,13 +453,14 @@ run-sdlc-pipeline            agent       input: scenario + requirement + answers
   sdlc-graph                 chain       the LangGraph invocation (a second one appears after a runtime re-plan)
     requirements-agent ...   agent       one per SDLC stage; status, attempts, error and stage output in metadata
       generate-requirements  chain       one model request; WARNING when it fell back to the offline playbook
-        call-azure-openai    generation  AzureChatOpenAI: messages, model, token usage (so Langfuse computes cost)
+        call-openai          generation  ChatOpenAI: messages, model, token usage (so Langfuse computes cost)
+        call-azure-openai    generation  same, for --llm azure (AzureChatOpenAI)
         replay-playbook      generation  offline mode: the reviewed response that was replayed
         retry-llm-call       event       each transient failure; open-circuit-breaker when the breaker trips
 ```
 
 - **Session** = run id, so a run, its resumes and its re-plans group together.
-- **Tags**: `asdlc`, the scenario, `llm-offline` / `llm-azure`, and `fault-drill` for injected faults.
+- **Tags**: `asdlc`, the scenario, `llm-offline` / `llm-openai` / `llm-azure`, and `fault-drill` for injected faults.
   **Version** = the agent version (prompts, playbooks, agent code), to compare runs across prompt changes.
 - **Levels**: failed stages are ERROR; blocked or awaiting-approval stages are WARNING.
 - **Scores**: `run-status` and `stage-success-rate` on every trace.
@@ -454,7 +476,7 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 48 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 53 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```
@@ -477,8 +499,8 @@ See [docs/TESTING_AND_LIMITATIONS.md](docs/TESTING_AND_LIMITATIONS.md) for the t
 **Deploy to Dev** (`.github/workflows/deploy-dev.yml`) runs after CI succeeds on a push to `main` (or by hand),
 on a self-hosted runner labelled `asdlc-dev` on the owner's Mac, in the GitHub Environment `dev`.
 `scripts/dev/deploy.sh` copies the tested commit into `~/asdlc-dev/releases/<id>`, reuses or builds a
-virtualenv, runs smoke tests and one greenfield orchestrator run (offline by default, `DEV_LLM=azure` to use
-Azure), restarts the URL shortener on `127.0.0.1:8080`, health-checks it and rolls back to the previous
+virtualenv, runs smoke tests and one greenfield orchestrator run (offline by default; `DEV_LLM=openai` or
+`DEV_LLM=azure` to use a real model), restarts the URL shortener on `127.0.0.1:8080`, health-checks it and rolls back to the previous
 release if anything fails.
 
 Because this repository is public, the self-hosted runner **never** runs on pull requests. Secrets for Dev

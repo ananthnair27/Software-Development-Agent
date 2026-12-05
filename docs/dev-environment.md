@@ -27,7 +27,7 @@ files and keys. So:
 - The runner is still registered to a public repo, so a fork PR that edits a workflow to say
   `runs-on: self-hosted` could try to use it. The repository setting below makes every outside
   contributor's workflow wait for your approval. **Read the diff of `.github/` before approving a fork PR.**
-- The URL shortener is started with a minimal environment (no Azure or Langfuse keys) and listens on
+- The URL shortener is started with a minimal environment (no OpenAI, Azure or Langfuse keys) and listens on
   `127.0.0.1` only.
 
 ## One-time setup (about 15 minutes)
@@ -52,10 +52,11 @@ choose **Require approval for all outside collaborators** → Save.
 - **Deployment branches and tags** → *Selected branches and tags* → add `main`.
 - Optional: **Required reviewers** → add yourself if you want to click "Approve" before each deploy.
 - Optional **Environment secrets** (only if you want GitHub to hold them; otherwise use step 6):
-  `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`,
+  `OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`,
   `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`.
-- Optional **Environment variables**: `DEV_LLM` = `azure` to make the deploy's smoke run use Azure OpenAI
-  (default `offline`), `SHORTENER_PORT` (default `8080`), `LANGFUSE_BASE_URL`.
+- Optional **Environment variables**: `DEV_LLM` = `openai` or `azure` to make the deploy's smoke run use
+  OpenAI or Azure OpenAI (default `offline`), `OPENAI_MODEL`, `OPENAI_BASE_URL`, `SHORTENER_PORT`
+  (default `8080`), `LANGFUSE_BASE_URL`.
 
 ### 4. Install Python 3.11+ on the Mac
 
