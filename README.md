@@ -60,6 +60,9 @@ export AZURE_OPENAI_DEPLOYMENT=gpt-4o
 python -m asdlc run brownfield --llm azure
 ```
 
+Or copy `.env.example` to `.env` (gitignored), fill it in, and load it with `set -a; source .env; set +a`.
+Never commit real keys.
+
 Model output must match the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same
 policy checks, gates and approvals. If Azure is down, retries -> circuit breaker -> offline fallback.
 

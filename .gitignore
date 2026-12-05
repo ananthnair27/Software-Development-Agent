@@ -4,3 +4,6 @@ __pycache__/
 *.db-*
 runs/
 workspace_faults/
+.env
+.env.*
+!.env.example
