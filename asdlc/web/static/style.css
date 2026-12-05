@@ -73,6 +73,25 @@ pre.summary { white-space: pre-wrap; font-size: 13px; margin: 0; }
 .artifact-list button { margin: 0; padding: 5px 10px; font-size: 12.5px; background: var(--bg); color: var(--text);
                         border: 1px solid var(--line); font-family: ui-monospace, Menlo, monospace; }
 .artifact-list button.sel { border-color: var(--accent); color: var(--accent); }
+.live { font-size: 12px; font-weight: 400; color: var(--ok); margin-left: 6px; animation: pulse 1s infinite alternate; }
+.act-bar { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 8px 0; }
+.act-bar select { width: auto; padding: 4px 8px; }
+.act-bar label { font-weight: 400; margin: 0; font-size: 13px; }
+.act-bar input { width: auto; margin-right: 4px; }
+.totals { font-size: 13px; margin: 4px 0 8px; }
+.activity { list-style: none; margin: 0; padding: 6px 8px; max-height: 360px; overflow: auto; background: var(--bg);
+            border: 1px solid var(--line); border-radius: 6px; font-size: 12.5px; }
+.activity li { display: grid; grid-template-columns: 64px 130px 1fr; gap: 8px; padding: 2px 0;
+               border-bottom: 1px dashed var(--line); }
+.activity li:last-child { border-bottom: 0; }
+.activity li[hidden] { display: none; }
+.activity .t { color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+.activity .s { font-family: ui-monospace, Menlo, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.activity .x { word-break: break-word; }
+.activity .lv-ok .x { color: var(--ok); }
+.activity .lv-warn .x { color: var(--warn); }
+.activity .lv-error .x { color: var(--bad); }
+.activity .cat-model .x::before { content: "◆ "; color: var(--accent); }
 details { margin-top: 20px; }
 summary { cursor: pointer; font-weight: 600; }
 a { color: var(--accent); }

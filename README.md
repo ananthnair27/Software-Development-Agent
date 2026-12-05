@@ -155,7 +155,7 @@ codebase_analysis ---------------------/                                        
 |---|---|
 | `__init__.py`, `__main__.py` | Package metadata (`__version__`); makes `python -m asdlc` call the CLI. |
 | `cli.py` | Command line interface: `run` (a scenario or `--requirement`), `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid), `ui`. Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
-| `web/` | Local web UI (`python -m asdlc ui`): `server.py` (standard-library HTTP server and JSON API on 127.0.0.1) and `static/` (one HTML page, CSS, plain JS). |
+| `web/` | Local web UI (`python -m asdlc ui`): `server.py` (standard-library HTTP server and JSON API on 127.0.0.1), `activity.py` (audit events as readable lines, streamed with Server-Sent Events) and `static/` (one HTML page, CSS, plain JS). |
 | `engine.py` | The stateful engine, compiled to a LangGraph `StateGraph`: schedules stages from the dependency graph, runs independent ones in parallel, enforces entry/exit gates, retries, fallback, rollback, safe stop, resume and runtime stage insertion. Persists state to `runs/<id>/state.json`. |
 | `graph.py` | Data model for the stage graph (`Stage`, `Gate`, `Graph`) with validation and cycle checks, plus `task_dag` for turning plan tasks into parallel waves (adds edges when two tasks touch the same file). |
 | `sdlc.py` | Builds the standard SDLC graph above, and the optional `change_review` / `threat_model` stages. |
@@ -218,6 +218,7 @@ must return, so swapping in OpenAI or Azure OpenAI changes *who writes* the JSON
 | `test_free_text.py` | `--requirement`: refused offline or without model settings; full governed runs with a fake OpenAI and Azure model; a model outage fails safely. |
 | `test_llm_providers.py` | OpenAI and Azure providers: settings from the environment, JSON mode, no temperature for OpenAI, error mapping (retry vs stop). No network. |
 | `test_contracts.py` | Messy real-model output shapes are normalised (or rejected with the field named), asked again when malformed, and a full run with messy OpenAI output succeeds. |
+| `test_activity.py` | The live activity feed: model-call events with duration and tokens, fallback marking, readable lines, partial lines, and the SSE stream (live, keep-alive, idle). |
 | `test_web_ui.py` | The web UI's API and local-only guards, and a real greenfield run started and approved through it. |
 
 ### `workspace/` - the URL shortener (agent output)
@@ -371,11 +372,22 @@ python -m asdlc ui               # opens http://127.0.0.1:8765 (--port to change
 - **Approvals:** when a run waits at a checkpoint (`requirements-assumptions`, `high-risk-change`,
   `release`), the page shows the evidence with **Approve** and **Deny**. Your name is recorded in the audit
   log, and the run continues right away.
+- **Behind the scenes:** a live feed of everything the run records, as it happens: stages starting, retrying
+  and finishing, each model call (role, provider/model, duration, input/output tokens, fallback), each policy
+  check (passed, warning or blocked, with the rule), every entry/exit gate, approvals, rollbacks. Filter by
+  stage and kind; totals for model calls, tokens, policy checks and gates sit on top.
 - **Artifacts:** spec, design, plan, test logs, security report and the engineering summary, plus the
   console output.
 - **Langfuse:** with tracing on, each run shows a link to its trace (one per run, resume or revise).
 
-How it works: the UI runs the normal CLI (`python -m asdlc run|resume`) as a child process and reads the same
+How it works: the page polls `GET /api/runs/<id>` for the run's status every 1.5 s while it works. The
+"Behind the scenes" feed is pushed instead: `GET /api/runs/<id>/events` is a Server-Sent Events stream that
+tails `runs/<id>/audit.jsonl` and sends each new event as one readable line (`asdlc/web/activity.py`). It
+resumes from the last event it sent (`Last-Event-ID`), ends with an `idle` event when the run stops, and the
+page reopens it when the run continues after an approval. The feed adds no model calls; the run itself records
+`llm_call` (duration, token usage) and `policy_passed` events in the audit log.
+
+The UI runs the normal CLI (`python -m asdlc run|resume`) as a child process and reads the same
 `runs/<id>/` files, so runs started in the UI can be inspected or continued from the CLI and the other way
 round. One run works at a time. The UI adds no dependencies (Python standard library only).
 
@@ -478,7 +490,7 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 60 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 65 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```

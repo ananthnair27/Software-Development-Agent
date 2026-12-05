@@ -22,14 +22,16 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import cli, tracing
+from . import activity
 from ..approvals import ApprovalGateway
 from ..sdlc import build_graph
 
@@ -59,6 +61,7 @@ class RunManager:
         self.root, self.runs, self.python = Path(root), Path(runs), python
         self.workspaces = Path(workspaces) if workspaces else self.root / "ui_workspaces"
         self.procs: dict[str, subprocess.Popen] = {}
+        self.sleep = time.sleep          # SSE polling interval hook (tests)
         self._lock = threading.Lock()
 
     # -- processes ----------------------------------------------------------------
@@ -439,10 +442,39 @@ def make_handler(manager: RunManager, port_ref: list[int]):
                 self._json(200, {"runs": manager.list_runs()})
             elif len(parts) == 3 and parts[:2] == ["api", "runs"]:
                 self._json(200, manager.detail(parts[2]))
+            elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "events":
+                self._events(parts[2])
             elif len(parts) == 5 and parts[:2] == ["api", "runs"] and parts[3] == "artifacts":
                 self._json(200, {"name": parts[4], "content": manager.artifact(parts[2], parts[4])})
             else:
                 raise ApiError(404, "not found")
+
+        def _events(self, run_id: str) -> None:
+            """Server-Sent Events: the run's audit log as readable activity lines, live while it works."""
+            run_id = manager._check_id(run_id)
+            if not (manager.runs / run_id).is_dir():
+                raise ApiError(404, f"no run {run_id}")
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                after = int(self.headers.get("Last-Event-ID") or query.get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            frames = activity.stream(manager.runs / run_id / "audit.jsonl", after,
+                                     still_working=lambda: manager.is_running(run_id), sleep=manager.sleep)
+            try:
+                self.wfile.write(b"retry: 2000\n\n")
+                for frame in frames:
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass          # the page closed the stream (switched run or tab closed)
+            self.close_connection = True
 
         def _post(self, parts: list[str]) -> None:
             body = self._body()

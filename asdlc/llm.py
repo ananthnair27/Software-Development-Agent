@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Optional
 
@@ -92,9 +93,15 @@ class _ChatJSONProvider:
     def __init__(self, chat, model: str) -> None:
         self.model = model
         self.chat = chat.bind(response_format={"type": "json_object"})
+        self._local = threading.local()        # usage of this thread's last call (stages run in parallel)
+
+    @property
+    def last_usage(self) -> Optional[dict]:
+        return getattr(self._local, "usage", None)
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
         import openai
+        self._local.usage = None
         try:
             config = {"run_name": self.run_name, "callbacks": tracing.llm_callbacks(),
                       "metadata": {"role": role, "model": self.model, "provider": self.name}}
@@ -105,6 +112,9 @@ class _ChatJSONProvider:
             if err.status_code in (408, 429) or err.status_code >= 500:
                 raise TransientError(f"{self.name} HTTP {err.status_code}") from None
             raise StageError(f"{self.name} HTTP {err.status_code}") from None
+        usage = getattr(msg, "usage_metadata", None) or {}
+        self._local.usage = {k: int(usage[k]) for k in ("input_tokens", "output_tokens", "total_tokens")
+                             if isinstance(usage.get(k), (int, float))} or None
         try:
             return json.loads(msg.content)
         except (TypeError, ValueError):
@@ -228,9 +238,11 @@ class ResilientLLM:
         last: Optional[Exception] = None
         if not self._circuit_open():
             for attempt in range(self.max_retries + 1):
+                started = time.monotonic()
                 try:
                     result = validate_contract(role, self.primary.generate(role, payload, ctx))
                     self._on_result(True, ctx, stage)
+                    _record_call(ctx, stage, role, self.primary, started)
                     return result, self.primary.name
                 except TransientError as err:
                     last = err
@@ -249,4 +261,17 @@ class ResilientLLM:
         ctx.audit.record("llm_fallback", stage, from_provider=self.primary.name, to_provider=self.fallback.name,
                          reason=str(last))
         ctx.metrics.inc("fallbacks")
-        return validate_contract(role, self.fallback.generate(role, payload, ctx)), self.fallback.name
+        started = time.monotonic()
+        result = validate_contract(role, self.fallback.generate(role, payload, ctx))
+        _record_call(ctx, stage, role, self.fallback, started, fallback=True)
+        return result, self.fallback.name
+
+
+def _record_call(ctx, stage: str, role: str, provider, started: float, fallback: bool = False) -> None:
+    """Audit one successful model call: provider, model, duration, token usage (live activity panel, metrics)."""
+    data = {"role": role, "provider": provider.name, "model": getattr(provider, "model", None),
+            "seconds": round(time.monotonic() - started, 3), "fallback": fallback}
+    usage = getattr(provider, "last_usage", None)
+    if usage:
+        data["tokens"] = usage
+    ctx.audit.record("llm_call", stage or None, **data)
