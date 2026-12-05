@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ASDLC orchestrator</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Agentic SDLC orchestrator</h1>
+  <div class="badges">
+    <span id="badge-azure" class="badge">Azure OpenAI: …</span>
+    <span id="badge-langfuse" class="badge">Langfuse: …</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="new-run">
+    <h2>New run</h2>
+    <form id="run-form" autocomplete="off">
+      <div class="seg" role="radiogroup" aria-label="Input">
+        <label><input type="radio" name="mode" value="requirement" checked> Type a requirement</label>
+        <label><input type="radio" name="mode" value="scenario"> Built-in scenario</label>
+      </div>
+
+      <div id="requirement-block">
+        <label for="requirement">Requirement</label>
+        <textarea id="requirement" rows="7"
+                  placeholder="e.g. Add a GET /api/v1/links endpoint that lists the 20 most recent links, newest first."></textarea>
+        <p class="hint" id="requirement-hint">New requirements are interpreted by Azure OpenAI. Offline mode can only
+          replay the three built-in scenarios.</p>
+      </div>
+
+      <div id="scenario-block" hidden>
+        <label for="scenario">Scenario</label>
+        <select id="scenario"></select>
+        <p class="hint" id="scenario-text"></p>
+      </div>
+
+      <fieldset>
+        <legend>Model</legend>
+        <label><input type="radio" name="llm" value="offline" checked> Offline (reviewed playbook, no keys)</label>
+        <label><input type="radio" name="llm" value="azure"> Azure OpenAI</label>
+        <p class="hint" id="llm-hint"></p>
+      </fieldset>
+
+      <label for="workspace">Workspace</label>
+      <select id="workspace"></select>
+      <p class="hint" id="workspace-hint"></p>
+
+      <button type="submit" id="start">Start run</button>
+      <p class="error" id="form-error" role="alert"></p>
+    </form>
+
+    <h2>Recent runs</h2>
+    <ul id="runs" class="runs"></ul>
+  </section>
+
+  <section class="panel" id="run-panel">
+    <div id="empty-run" class="muted">Start a run or pick a recent one.</div>
+    <div id="run" hidden>
+      <div class="run-head">
+        <h2 id="run-title"></h2>
+        <span id="run-status" class="pill"></span>
+      </div>
+      <p id="run-meta" class="muted"></p>
+      <blockquote id="run-requirement"></blockquote>
+      <p id="run-trace"></p>
+      <p id="run-reason" class="muted"></p>
+      <div class="actions">
+        <button type="button" id="stop" class="secondary" hidden>Stop safely</button>
+        <button type="button" id="resume" class="secondary" hidden>Resume</button>
+      </div>
+
+      <div id="approvals"></div>
+
+      <h3>Stages</h3>
+      <ol id="stages" class="stages"></ol>
+
+      <h3>Artifacts</h3>
+      <div id="artifacts" class="artifact-list"></div>
+      <pre id="artifact-view" class="viewer" hidden></pre>
+
+      <details>
+        <summary>Console output</summary>
+        <pre id="log" class="viewer"></pre>
+      </details>
+    </div>
+  </section>
+</main>
+
+<template id="approval-tpl">
+  <div class="approval">
+    <h3>Waiting for you: <span class="cp"></span></h3>
+    <pre class="summary"></pre>
+    <div class="row">
+      <input class="by" placeholder="Your name (recorded in the audit log)" maxlength="80">
+      <input class="note" placeholder="Note (optional)" maxlength="500">
+    </div>
+    <div class="row">
+      <button type="button" class="approve">Approve</button>
+      <button type="button" class="deny danger">Deny</button>
+    </div>
+    <p class="error"></p>
+  </div>
+</template>
+</body>
+</html>

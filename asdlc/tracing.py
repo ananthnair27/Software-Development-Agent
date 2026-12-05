@@ -30,6 +30,7 @@ import json
 import os
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 TRACE_NAME = "run-sdlc-pipeline"
@@ -106,6 +107,33 @@ def client():
     return _client
 
 
+# ---------------------------------------------------------------- trace links (CLI output, web UI)
+TRACE_URLS_FILE = "trace_urls.json"
+
+
+def _record_trace_url(lf, root, run_dir) -> None:
+    """Remember the Langfuse URL of this invocation's trace in runs/<id>/trace_urls.json. Never fails a run."""
+    try:
+        url = lf.get_trace_url(trace_id=root.trace_id)
+        if not url:
+            return
+        path = Path(run_dir) / TRACE_URLS_FILE
+        urls = json.loads(path.read_text()) if path.exists() else []
+        if url not in urls:
+            path.write_text(json.dumps(urls + [url], indent=2))
+    except Exception:  # noqa: BLE001 - observability must never break the run
+        pass
+
+
+def trace_urls(run_dir) -> list[str]:
+    """Langfuse trace URLs for a run, oldest first (one per run/resume/revise invocation)."""
+    path = Path(run_dir) / TRACE_URLS_FILE
+    try:
+        return [u for u in json.loads(path.read_text()) if isinstance(u, str) and u.startswith(("http://", "https://"))]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
 # ---------------------------------------------------------------- run (trace root)
 @contextmanager
 def trace_run(ctx) -> Iterator[Any]:
@@ -121,6 +149,7 @@ def trace_run(ctx) -> Iterator[Any]:
             input={"scenario": ctx.scenario, "requirement": ctx.playbook.requirement,
                    "answers": ctx.options.get("answers", {})},
             metadata={"run_id": ctx.run_id, "workspace": str(ctx.workspace)}) as root:
+        _record_trace_url(lf, root, ctx.run_dir)
         with propagate_attributes(
                 trace_name=TRACE_NAME, session_id=ctx.run_id,
                 tags=["asdlc", ctx.scenario, f"llm-{llm_kind}"] + (["fault-drill"] if ctx.options.get("fault") else []),

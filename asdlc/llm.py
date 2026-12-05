@@ -25,6 +25,7 @@ CONTRACTS: dict[str, list[str]] = {
     "design": ["components", "decisions", "api_changes", "data_changes"],
     "planner": ["tasks"],
     "implementer": ["edits"],
+    "threat_model": ["threats"],   # model-written only for free-text requirements (playbooks/custom.py)
 }
 
 SYSTEM_PROMPTS = {
@@ -37,6 +38,9 @@ SYSTEM_PROMPTS = {
     "implementer": "You are a careful senior engineer. Return edits as JSON: {edits:[{path, op: create|replace|"
                    "append, find, content}]}. 'find' must match the current file exactly once. Never add "
                    "secrets, eval/exec, shell=True or string-formatted SQL. Reply with JSON only.",
+    "threat_model": "You are an application security engineer. Build a STRIDE-lite threat model for the spec and "
+                    "plan: {threats:[{threat, stride, severity: low|medium|high, mitigation, task}]} where 'task' "
+                    "is the id of the plan task that mitigates it (or null). Reply with JSON only.",
 }
 
 
