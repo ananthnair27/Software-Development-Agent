@@ -1,67 +1,344 @@
 # Agentic SDLC Orchestrator - URL Shortener
 
 A working prototype that turns a requirement into a **reviewable engineering outcome** through a governed,
-agentic SDLC: requirements -> design -> plan -> implementation -> tests -> security -> docs -> release.
+agentic software development lifecycle (SDLC):
+requirements -> design -> plan -> implementation -> tests -> security -> docs -> release.
 
 > **Principle:** agents execute inside defined autonomy boundaries; humans own approvals and final quality.
 
-The product built by the agents is a **URL shortener** (create / redirect / analytics / expiry / abuse protection).
-The interesting part is the **orchestrator** (`asdlc/`) that builds and changes it.
+The product the agents build and change is a **URL shortener** (create, redirect, analytics, expiry, abuse
+protection). The interesting part is the **orchestrator** in `asdlc/`, which runs the agents as a
+[LangGraph](https://github.com/langchain-ai/langgraph) `StateGraph` with gates, policy checks, human approvals,
+retries, rollback and a tamper-evident audit log.
 
-## Quick start (Python 3.11+, required by Langfuse 5.x)
+- Runs fully **offline** by default (deterministic, reviewed "playbook" responses, no API keys).
+- Can use a real model through **Azure OpenAI** (`--llm azure`).
+- Optional tracing with **Langfuse**.
+- **CI** on GitHub Actions and a **Deploy to Dev** pipeline that targets the owner's own Mac.
+
+Contents: [Quick start](#quick-start) · [How it works](#how-it-works) · [Repository map](#repository-map) ·
+[Setup and configuration](#setup-and-configuration) · [Running](#running-the-orchestrator) ·
+[Scenarios and fault drills](#scenarios-and-fault-drills) · [Azure OpenAI](#using-a-real-model-azure-openai) ·
+[Langfuse](#tracing-with-langfuse-optional) · [Tests](#tests) · [CI/CD](#cicd-and-the-dev-environment) ·
+[Further reading](#further-reading)
+
+---
+
+## Quick start
+
+Requires **Python 3.11+** (Langfuse 5.x does not install on 3.10).
 
 ```bash
-pip install -r requirements.txt     # langgraph, langchain-openai, langfuse
-python demo.py                      # 3 scenarios + human approvals + re-plan + 4 fault drills (~30 s)
-python -m unittest discover -s tests -t .              # orchestrator tests (32)
-cd workspace && python -m unittest discover -s tests -t .   # product tests (34)
-cd workspace && python -m shortener.server                   # run the URL shortener on :8080
+git clone https://github.com/ananthnair27/software-development-agent.git
+cd software-development-agent
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt                     # langgraph, langchain-openai, langfuse
+
+python demo.py                                      # 3 scenarios + approvals + re-plan + 4 fault drills (~30 s)
+cd workspace && python -m shortener.server          # run the generated URL shortener on 127.0.0.1:8080
 ```
 
-Windows: use `py` instead of `python`. Offline mode needs no API keys; the URL shortener in `workspace/` is
-standard library only.
+Windows: use `py` instead of `python`. Offline mode needs no API keys, and the URL shortener in `workspace/`
+uses only the Python standard library.
 
-## What you get
+> **Note:** `demo.py` deletes and rebuilds `workspace/`, `workspace_faults/` and `runs/`. The committed
+> `workspace/` is simply the output of the last full demo (URL shortener v1.2.0).
 
-| Requirement in the brief | Where it is |
+---
+
+## How it works
+
+### Control plane vs. agents
+
+The design separates a **deterministic control plane** (the orchestrator) from **agents** that do the work.
+Agents may be smart and non-deterministic; the orchestrator decides what may run, when, with what evidence,
+and what happens on failure. Agents never write files, approve anything or skip a gate.
+
+```mermaid
+flowchart LR
+  H[Humans<br/>product owner, tech lead,<br/>release manager]
+  subgraph O[Orchestrator - asdlc/]
+    E[Engine on LangGraph<br/>gates, retries, rollback,<br/>safe stop, resume, re-plan]
+    P[Policy engine]
+    A[Approval gateway]
+    L[Audit log + metrics]
+  end
+  AG[Agents<br/>asdlc/agents/]
+  M[LLM<br/>offline playbook or Azure OpenAI]
+  W[(workspace/<br/>URL shortener)]
+  E --> AG -- JSON contracts --> M
+  AG -- edit sets --> P -- validated edits --> W
+  E --> A <--> H
+  E --> L
+```
+
+### The SDLC flow
+
+Defined in `asdlc/sdlc.py`. Independent stages run in parallel and join where they meet.
+
+```
+intake -> requirements -> clarify? ---\
+                                       +-> design -> plan -> [change_review?] [threat_model?] -> implement
+codebase_analysis ---------------------/                                                            |
+                     +---------------------------+---------------------------+-----------------------+
+                     v                           v                           v
+                unit_tests -> integration_tests  security_review            docs
+                     \___________________________|___________________________/
+                                                 v
+                                         release_readiness (human approval)
+```
+
+| Stage | What it does | Gate / checkpoint |
+|---|---|---|
+| `intake` | Capture the request, detect greenfield vs brownfield | |
+| `requirements` | Normalise intent into functional / non-functional requirements and acceptance criteria; lint ambiguity | every FR traceable |
+| `clarify` *(only if ambiguous)* | Turn vague words into explicit assumptions with safe defaults | human: `requirements-assumptions` |
+| `codebase_analysis` *(brownfield only)* | AST scan: modules, import graph, HTTP routes, DB tables | |
+| `design` | Architecture, impact analysis, ADRs (join point) | every FR maps to a component |
+| `plan` | Task DAG with dependencies, parallel waves and risk; may insert stages | plan complete |
+| `change_review` *(inserted at runtime)* | Review of high-risk or protected-path changes | human: `high-risk-change` |
+| `threat_model` *(inserted at runtime)* | STRIDE-lite threat model mapped to tasks | high threats mitigated |
+| `implement` | Apply policy-checked edits wave by wave; rolls back on failure | |
+| `unit_tests` -> `integration_tests` | Run unit tests, then black-box HTTP tests against a live server | tests green; rollback on failure |
+| `security_review` | Policy scan (security, compliance, supply chain) + compile check | no blocking findings |
+| `docs` | README / CHANGELOG + OpenAPI-vs-code drift check | API contract in sync |
+| `release_readiness` | Aggregate evidence into a checklist and engineering summary | human: `release` |
+
+### What happens on failure
+
+- **Retries** with exponential backoff (per-stage limits), then **fallback** agents/providers.
+- **LLM resilience**: retries -> circuit breaker -> offline playbook fallback (`asdlc/llm.py`).
+- **Rollback**: the workspace is snapshotted and restored when a stage that writes code fails.
+- **Safe stop**: a pending approval, a policy block or an exhausted retry budget stops the run and persists
+  `runs/<id>/state.json`; `python -m asdlc resume <id>` continues it.
+- **Re-plan**: each stage has a fingerprint of its inputs. `asdlc revise` with new answers re-runs only the
+  stages whose inputs changed, and approvals tied to changed evidence become void.
+
+---
+
+## Repository map
+
+```
+.
+├── asdlc/                 the orchestrator (control plane + agents)
+│   └── agents/            one module per SDLC role
+├── playbooks/             offline "LLM" responses per scenario (+ greenfield code templates)
+├── policy/                guardrail rules and pre-approval files
+├── scenarios/             answer files used to revise the ambiguous scenario
+├── tests/                 tests for the orchestrator itself
+├── workspace/             the URL shortener the agents produced (regenerated by demo.py)
+├── docs/                  architecture, scenarios, testing, Dev environment, write-up PDF
+├── scripts/dev/           deploy / start / stop scripts for the local Dev environment
+├── .github/workflows/     CI and Deploy to Dev
+├── demo.py                end-to-end demo script
+└── runs/                  (generated, gitignored) state, audit log and artifacts per run
+```
+
+### Top-level files
+
+| File | Purpose |
 |---|---|
-| Requirement understanding, ambiguity | `asdlc/agents/requirements.py` (ambiguity lint + assumptions + human checkpoint) |
-| Task decomposition with dependencies | `asdlc/agents/planning.py`, `asdlc/graph.py::task_dag` (DAG, file-conflict edges, parallel waves) |
-| Codebase reasoning (brownfield) | `asdlc/agents/analysis.py` (AST scan, import graph, routes, tables, impact analysis) |
-| Orchestration: DAG, gates, parallel + join | `asdlc/sdlc.py`, `asdlc/graph.py`, `asdlc/engine.py` (compiled to a **LangGraph** `StateGraph`) |
-| Observability (optional) | **Langfuse** tracing, `asdlc/tracing.py` |
-| Cross-stage context + decision lineage | `asdlc/context.py` (`ctx.decide(..., based_on=[...])`) |
-| Human approval checkpoints | `asdlc/approvals.py` (evidence-bound approvals) |
-| Retries, fallback, rollback, safe stop | `asdlc/engine.py`, `asdlc/llm.py` (circuit breaker), `asdlc/workspace.py` |
-| Policy guardrails (security, compliance, change control) | `policy/policy.json` + `asdlc/policy.py` (checked **before** any write) |
-| Audit-grade traceability | `runs/<id>/audit.jsonl` (hash-chained), `python -m asdlc verify-audit <id>` |
-| Reliability metrics (success rate, retry/rollback, MTTR, latency) | `asdlc/metrics.py`, `python -m asdlc metrics` |
-| Dynamic re-planning | stage fingerprints + `asdlc revise`; runtime stage insertion (`change_review`, `threat_model`) |
-| Engineering outputs | `workspace/` (code, OpenAPI, unit + integration tests, README, CHANGELOG) |
-| Final engineering summary | `runs/<id>/artifacts/99_engineering_summary.md` |
+| `demo.py` | Runs the whole story end to end: 3 scenarios, human approvals, a re-plan, 4 fault drills, audit verification and metrics. `--quick` runs only the scenarios. |
+| `requirements.txt` | Runtime dependencies: `langgraph`, `langchain-openai`, `langfuse`. |
+| `.env.example` | Template for Azure OpenAI and Langfuse variables. Copy to `.env` (gitignored). |
+| `.gitignore` | Ignores `runs/`, `workspace_faults/`, SQLite files, `.env` and `.env.*` (except the example). |
+| `.gitleaks.toml` | Secret-scan config for CI; allowlists only the two deliberately fake keys used by tests and the `secret-leak` drill. |
+| `ruff.toml` | Lint config for CI, limited to real-bug rules (syntax errors, undefined names, unused imports). |
 
-## CLI
+### `asdlc/` - the orchestrator
+
+| File | Purpose |
+|---|---|
+| `__init__.py`, `__main__.py` | Package metadata (`__version__`); makes `python -m asdlc` call the CLI. |
+| `cli.py` | Command line interface: `run`, `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid). Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
+| `engine.py` | The stateful engine, compiled to a LangGraph `StateGraph`: schedules stages from the dependency graph, runs independent ones in parallel, enforces entry/exit gates, retries, fallback, rollback, safe stop, resume and runtime stage insertion. Persists state to `runs/<id>/state.json`. |
+| `graph.py` | Data model for the stage graph (`Stage`, `Gate`, `Graph`) with validation and cycle checks, plus `task_dag` for turning plan tasks into parallel waves (adds edges when two tasks touch the same file). |
+| `sdlc.py` | Builds the standard SDLC graph above, and the optional `change_review` / `threat_model` stages. |
+| `context.py` | Shared run context: stage outputs, decision lineage (`ctx.decide(..., based_on=[...])`), artifacts, input fingerprints and the error types (`StageError`, `TransientError`, `PolicyViolation`). |
+| `llm.py` | LLM providers behind one interface: `PlaybookProvider` (offline), `AzureOpenAIProvider` (LangChain `AzureChatOpenAI`, JSON mode), `OutageProvider` (fault drill) and `ResilientLLM` (retries, circuit breaker, fallback). Validates every response against per-role JSON `CONTRACTS`. |
+| `policy.py` | Loads `policy/policy.json` and checks every proposed edit *before* it is written: block / approval / warn rules, forbidden and protected paths, change-size limits, dependency allowlist. |
+| `approvals.py` | Human approval gateway: interactive (terminal) or file-based (`runs/<id>/approvals.json` + optional pre-approval file). Approvals are bound to the evidence they were given for. |
+| `audit.py` | Append-only, hash-chained audit log (`runs/<id>/audit.jsonl`). Editing or deleting any line breaks the chain; `verify()` reports the first bad record. |
+| `metrics.py` | Reliability metrics per run and across runs: success rate, retry and rollback frequency, MTTR, stage latency. |
+| `workspace.py` | Applies validated edit sets to the workspace, snapshots it and restores it on rollback. Agents return edits as data; only this module writes files. |
+| `tracing.py` | Optional Langfuse tracing (off unless keys are set): trace/span naming, tags, levels, scores, secret masking and noise filtering. |
+
+### `asdlc/agents/` - one module per SDLC role
+
+| File | Purpose |
+|---|---|
+| `__init__.py` | Describes the agent contract: each agent is `run(ctx) -> dict` with one job and records key choices with `ctx.decide`. |
+| `requirements.py` | Intake, requirement normalisation, ambiguity lint, the clarify step and FR traceability checks. |
+| `analysis.py` | Brownfield codebase reasoning (AST scan, import graph, routes, tables, impact analysis) and the design stage. |
+| `planning.py` | Task decomposition, change review for risky edits, threat model, and their gate checks. |
+| `implementation.py` | Executes the task DAG wave by wave (parallel inside a wave); every edit is policy-checked before writing. |
+| `verification.py` | Unit and integration test runs, security review, docs generation, and the matching gates (including OpenAPI-vs-code drift). |
+| `release.py` | Release readiness checklist and the final engineering summary (`99_engineering_summary.md`). |
+
+### `playbooks/` - offline LLM responses
+
+A playbook is a deterministic stand-in for the model. Each role returns exactly the JSON contract a real model
+must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how it is governed*.
+
+| File | Purpose |
+|---|---|
+| `base.py` | `BasePlaybook` shared by all scenarios; also injects the `bad-patch` and `secret-leak` faults. |
+| `greenfield.py` | Scenario 1: build the URL shortener from an empty workspace. |
+| `brownfield.py` | Scenario 2: add link expiry, fix the duplicate-alias 500 error, refactor the repository layer. |
+| `ambiguous.py` | Scenario 3: "Make the short links safer and faster." Assumptions, defaults, and revised answers. |
+| `greenfield_files/` | Source templates the greenfield playbook writes: the v1.0 `shortener/` package, its tests and `openapi.yaml`. |
+
+### `policy/` - guardrails as data
+
+| File | Purpose |
+|---|---|
+| `policy.json` | Autonomy boundaries, protected and forbidden paths, change-size limits, dependency allowlist and rules (e.g. SEC-001 hard-coded secrets, SEC-002 private keys, SEC-003 `eval`/`exec`). Owners can change rules without touching code. |
+| `approvals.demo.json` | Pre-approves `release` so the greenfield scenario can run unattended. |
+| `approvals.faults.json` | Standing approvals for `high-risk-change` and `release` used by the fault drills. |
+
+### `scenarios/`
+
+| File | Purpose |
+|---|---|
+| `ambiguous_answers_revised.json` | The human's revised answers for scenario 3 (no local cache, rate limit 5/min, explicit safety scope). Used with `asdlc revise` to trigger a re-plan. |
+
+### `tests/` - orchestrator tests
+
+| File | Purpose |
+|---|---|
+| `test_orchestrator.py` | Unit tests for the graph, audit chain, policy engine, workspace edits, engine (retries, rollback, approvals) and LLM resilience. |
+| `test_e2e.py` | Runs the real SDLC graph through the CLI in a temporary workspace. |
+
+### `workspace/` - the URL shortener (agent output)
+
+Standard library only (`http.server` + SQLite). Version 1.2.0 after all three scenarios.
+
+| File | Purpose |
+|---|---|
+| `shortener/server.py` | Entry point: `python -m shortener.server`. |
+| `shortener/api.py` | HTTP layer: routing, JSON, error mapping, request logging. |
+| `shortener/service.py` | Business logic (no HTTP, no SQL), so it is easy to unit test. |
+| `shortener/storage.py` | SQLite persistence with forward-only, versioned migrations. |
+| `shortener/models.py` | The `Link` data model. |
+| `shortener/codes.py` | Short-code generation and custom alias rules. |
+| `shortener/validation.py` | Target URL validation, including unsafe hosts (private IPs, localhost, credentials in the URL). |
+| `shortener/ratelimit.py` | Per-client token-bucket rate limiter for link creation. |
+| `shortener/errors.py` | Domain errors that each carry their HTTP status (400, 404, 409, 410, 429). |
+| `shortener/config.py` | Settings from `SHORTENER_*` environment variables. |
+| `tests/unit/`, `tests/integration/` | Unit tests and black-box HTTP tests against a live server (`helpers.py` starts one on a free port). |
+| `openapi.yaml` | OpenAPI 3 contract, kept in sync with the code by the docs gate. |
+| `README.md`, `CHANGELOG.md` | Product docs written by the docs agent (1.0.0 -> 1.1.0 -> 1.2.0). |
+
+API: `GET /healthz`, `POST /api/v1/links`, `GET /api/v1/links/{code}`, `GET /api/v1/links/{code}/stats`,
+`DELETE /api/v1/links/{code}`, `GET /{code}` (redirect).
+
+### `docs/`
+
+| File | Purpose |
+|---|---|
+| `ARCHITECTURE.md` | Components, orchestration model, what happens inside a stage, governance controls, key decisions, production path on Azure. |
+| `SCENARIOS.md` | The three scenarios and four fault drills, step by step. |
+| `TESTING_AND_LIMITATIONS.md` | Testing approach, trade-offs, assumptions, limitations and next steps. |
+| `dev-environment.md` | How to set up and operate the self-hosted runner and the local Dev environment. |
+| `demo_output.txt` | Captured output of a full `python demo.py` run. |
+| `Agentic_SDLC_Orchestrator_-_URL_Shortener.pdf` | The original write-up. |
+
+### `scripts/dev/` and `.github/workflows/`
+
+| File | Purpose |
+|---|---|
+| `scripts/dev/common.sh` | Shared settings (`~/asdlc-dev` layout, finding Python 3.11+). |
+| `scripts/dev/deploy.sh` | Deploys a commit to the Dev machine: release dir, cached virtualenv, smoke tests, restart, health check, rollback. |
+| `scripts/dev/shortener.sh` | `start`, `stop`, `restart`, `status`, `logs` for the Dev URL shortener. |
+| `.github/workflows/ci.yml` | CI on GitHub-hosted runners (see [CI/CD](#cicd-and-the-dev-environment)). |
+| `.github/workflows/deploy-dev.yml` | Deploy to Dev on the self-hosted runner after CI passes on `main`. |
+
+### `runs/<id>/` (generated)
+
+`state.json` (resumable state), `audit.jsonl` (hash-chained log), `approvals.json`, `snapshots/` (workspace
+snapshots for rollback) and `artifacts/` (spec, design, plan, test reports, `99_engineering_summary.md`).
+
+---
+
+## Setup and configuration
+
+1. Install Python 3.11 or newer and run `pip install -r requirements.txt` (a virtualenv is recommended).
+2. For offline mode, you are done. No keys are needed.
+3. For Azure OpenAI or Langfuse, copy the template and fill it in:
+
+   ```bash
+   cp .env.example .env          # .env is gitignored
+   # edit .env
+   set -a; source .env; set +a   # the app reads the environment; it does not load .env itself
+   ```
+
+| Variable | Used for |
+|---|---|
+| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource URL, e.g. `https://<resource>.openai.azure.com` |
+| `AZURE_OPENAI_API_KEY` | Azure OpenAI key (prefer Managed Identity in production) |
+| `AZURE_OPENAI_DEPLOYMENT` | Model deployment name, e.g. `gpt-4o` |
+| `AZURE_OPENAI_API_VERSION` | API version (default in the template: `2024-10-21`) |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | Turn on Langfuse tracing (both required) |
+| `LANGFUSE_BASE_URL` | Langfuse region or self-hosted URL (`LANGFUSE_HOST` also works) |
+| `LANGFUSE_TRACING_ENVIRONMENT` | `development` (default), `staging` or `production` |
+| `SHORTENER_HOST`, `SHORTENER_PORT`, `SHORTENER_DB`, `SHORTENER_BASE_URL`, `SHORTENER_IP_SALT`, `SHORTENER_RATE_LIMIT_PER_MIN` | URL shortener runtime settings |
+
+> **Never commit real keys.** `.env` and `.env.*` are gitignored, CI runs gitleaks on every push and pull
+> request, and the policy engine blocks hard-coded secrets in agent-written code.
+
+---
+
+## Running the orchestrator
 
 ```bash
 python -m asdlc run <greenfield|brownfield|ambiguous> [--workspace DIR] [--approvals FILE]
-                    [--interactive] [--answers FILE] [--fault flaky-tests|llm-outage|bad-patch|secret-leak]
+                    [--interactive] [--answers FILE] [--run-id ID]
+                    [--fault flaky-tests|llm-outage|bad-patch|secret-leak]
                     [--llm offline|azure]
 python -m asdlc approve <run> <checkpoint> --by NAME [--deny] [--note TEXT]
 python -m asdlc resume  <run>                  # continue after a safe stop
 python -m asdlc revise  <run> --answers FILE   # human changes an upstream answer -> re-plan
 python -m asdlc stop    <run>                  # kill switch
-python -m asdlc status | verify-audit <run>
-python -m asdlc metrics | graph
+python -m asdlc status <run>                   # stage-by-stage status of a run
+python -m asdlc verify-audit <run>             # check the hash chain
+python -m asdlc metrics                        # reliability metrics across runs
+python -m asdlc graph                          # print the compiled graph as Mermaid
 ```
 
-## CI/CD and the Dev environment
+A typical human-in-the-loop run:
 
-GitHub Actions runs **CI** (lint, Bandit, tests on Linux and macOS, offline demo, gitleaks, pip-audit) on every
-pull request and push. After CI passes on `main`, **Deploy to Dev** runs on a self-hosted runner on the
-owner's own Mac, which is the Dev environment: it installs the release under `~/asdlc-dev`, smoke-tests it and
-restarts the URL shortener on `127.0.0.1:8080`, rolling back if the health check fails.
-Because this repo is public, the self-hosted runner never runs on pull requests.
-Setup and operations: [`docs/dev-environment.md`](docs/dev-environment.md).
+```bash
+python -m asdlc run brownfield --run-id bf-1              # safe-stops at 'high-risk-change'
+python -m asdlc approve bf-1 high-risk-change --by tech-lead --note "additive migration OK"
+python -m asdlc resume bf-1                               # safe-stops at 'release'
+python -m asdlc approve bf-1 release --by release-manager
+python -m asdlc resume bf-1                               # completes
+cat runs/bf-1/artifacts/99_engineering_summary.md
+```
+
+Exit codes for `run`, `resume` and `revise`: `0` completed, `2` anything else (safe-stopped for an approval,
+blocked by policy, or failed). Check `python -m asdlc status <run>` for the reason.
+
+---
+
+## Scenarios and fault drills
+
+| Scenario | Requirement | What it shows |
+|---|---|---|
+| **Greenfield** | Build the URL shortener from an empty workspace | Full pipeline, parallel verification, release approval |
+| **Brownfield** | Add link expiry, fix duplicate-alias 500, refactor | Codebase analysis, protected-path change review, additive migration |
+| **Ambiguous** | "Make the short links safer and faster." | Assumptions + human checkpoint; the default "faster = local cache" breaks expiry, tests catch it and roll back; `revise` re-plans only affected stages |
+
+| Fault drill (`--fault`) | Control exercised |
+|---|---|
+| `flaky-tests` | Bounded retry with backoff |
+| `llm-outage` | Retries, circuit breaker, then fallback provider |
+| `bad-patch` | Plausible-but-wrong patch -> tests fail -> rollback -> `resume` heals |
+| `secret-leak` | Policy blocks a hard-coded credential **before** it is written |
+
+`python demo.py` runs all of these in order. Details: [docs/SCENARIOS.md](docs/SCENARIOS.md).
+
+---
 
 ## Using a real model (Azure OpenAI)
 
@@ -72,12 +349,11 @@ export AZURE_OPENAI_DEPLOYMENT=gpt-4o
 python -m asdlc run brownfield --llm azure
 ```
 
-Or copy `.env.example` to `.env` (gitignored), fill it in, and load it with `set -a; source .env; set +a`.
-Never commit real keys.
+The call goes through LangChain's `AzureChatOpenAI` (`langchain-openai`) in JSON mode. Model output must match
+the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same policy checks, gates and
+approvals as offline mode. If Azure is down: retries -> circuit breaker -> offline playbook fallback.
 
-The Azure call goes through LangChain's `AzureChatOpenAI` (`langchain-openai`).
-Model output must match the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same
-policy checks, gates and approvals. If Azure is down, retries -> circuit breaker -> offline fallback.
+---
 
 ## Tracing with Langfuse (optional)
 
@@ -86,12 +362,12 @@ Langfuse is the observability layer for the LangGraph run. It is off unless both
 ```bash
 export LANGFUSE_PUBLIC_KEY=pk-lf-...
 export LANGFUSE_SECRET_KEY=sk-lf-...
-export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # your region or self-hosted URL (LANGFUSE_HOST also works)
-export LANGFUSE_TRACING_ENVIRONMENT=development       # optional; staging / production for real runs
+export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # your region or self-hosted URL
+export LANGFUSE_TRACING_ENVIRONMENT=development       # optional
 python -m asdlc run brownfield --llm azure
 ```
 
-Each `run`, `resume` or `revise` is one trace, shaped like this:
+Each `run`, `resume` or `revise` is one trace:
 
 ```
 run-sdlc-pipeline            agent       input: scenario + requirement + answers; output: status, stages, pending approvals
@@ -103,33 +379,64 @@ run-sdlc-pipeline            agent       input: scenario + requirement + answers
         retry-llm-call       event       each transient failure; open-circuit-breaker when the breaker trips
 ```
 
-- **Session** = run id, so a run, its resumes and its re-plans group together in the Sessions view.
+- **Session** = run id, so a run, its resumes and its re-plans group together.
 - **Tags**: `asdlc`, the scenario, `llm-offline` / `llm-azure`, and `fault-drill` for injected faults.
-  **Version** = the agent version (prompts, playbooks, agent code), so you can compare runs before and after a prompt change.
-- **Levels**: failed stages are ERROR and blocked or awaiting-approval stages are WARNING, so problems are easy to filter.
-- **Scores** on every trace: `run-status` (completed / safe_stopped / failed) and `stage-success-rate`.
-- **Masking**: hard-coded secrets and private keys (the same shapes policy SEC-001/SEC-002 blocks) are redacted
-  from every span before export. The `secret-leak` fault drill shows `[REDACTED]` in Langfuse.
-- **Noise filter**: LangGraph nodes that only passed through (stage already done, safe stop) are not exported.
-- Langfuse never fails a run: if it is unreachable, the run completes and the export errors are only logged.
+  **Version** = the agent version (prompts, playbooks, agent code), to compare runs across prompt changes.
+- **Levels**: failed stages are ERROR; blocked or awaiting-approval stages are WARNING.
+- **Scores**: `run-status` and `stage-success-rate` on every trace.
+- **Masking**: secrets and private keys (the shapes policy SEC-001/SEC-002 blocks) are redacted before export.
+- **Noise filter**: LangGraph nodes that only passed through are not exported.
+- Langfuse never fails a run: if it is unreachable, export errors are only logged.
 
-The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approvals and policy decisions;
-Langfuse does not replace it.
+The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approvals and policy decisions.
 
-## Docs
+---
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -t .                    # orchestrator: 33 tests
+cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
+python demo.py                                               # end-to-end, offline
+```
+
+See [docs/TESTING_AND_LIMITATIONS.md](docs/TESTING_AND_LIMITATIONS.md) for the testing approach and known limits.
+
+---
+
+## CI/CD and the Dev environment
+
+**CI** (`.github/workflows/ci.yml`) runs on GitHub-hosted runners on every pull request and every push to `main`:
+
+| Job | What it does |
+|---|---|
+| Lint and static security | Ruff (real-bug rules) and Bandit (medium/high) |
+| Tests | Orchestrator tests, URL shortener tests and the offline `demo.py` on Ubuntu (Python 3.11, 3.13) and macOS (3.12); uploads `runs/` as an artifact |
+| Secret scan | gitleaks over the full history |
+| Dependency audit | `pip-audit -r requirements.txt` |
+
+**Deploy to Dev** (`.github/workflows/deploy-dev.yml`) runs after CI succeeds on a push to `main` (or by hand),
+on a self-hosted runner labelled `asdlc-dev` on the owner's Mac, in the GitHub Environment `dev`.
+`scripts/dev/deploy.sh` copies the tested commit into `~/asdlc-dev/releases/<id>`, reuses or builds a
+virtualenv, runs smoke tests and one greenfield orchestrator run (offline by default, `DEV_LLM=azure` to use
+Azure), restarts the URL shortener on `127.0.0.1:8080`, health-checks it and rolls back to the previous
+release if anything fails.
+
+Because this repository is public, the self-hosted runner **never** runs on pull requests. Secrets for Dev
+live in the `dev` Environment or in `~/asdlc-dev/.env` on the Mac, never in the repository.
+
+```bash
+bash scripts/dev/shortener.sh status    # or start | stop | restart | logs
+```
+
+Setup and operations: [docs/dev-environment.md](docs/dev-environment.md).
+
+---
+
+## Further reading
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - components, orchestration model, control flow, key decisions
-- [docs/SCENARIOS.md](docs/SCENARIOS.md) - greenfield, brownfield, ambiguous + fault drills, step by step
+- [docs/SCENARIOS.md](docs/SCENARIOS.md) - greenfield, brownfield, ambiguous and fault drills, step by step
 - [docs/TESTING_AND_LIMITATIONS.md](docs/TESTING_AND_LIMITATIONS.md) - testing approach, trade-offs, limitations
-
-## Layout
-
-```
-asdlc/              orchestrator (engine, graph, gates, policy, approvals, audit, metrics, llm, agents/)
-playbooks/          scenario playbooks = offline, reviewed LLM responses (+ greenfield code templates)
-policy/             policy.json (guardrails), approval files for unattended demos
-scenarios/          answer files for the ambiguous scenario
-tests/              orchestrator unit + e2e tests
-workspace/          the URL shortener produced by the agents (created by demo.py)
-runs/<id>/          state.json, audit.jsonl, approvals, snapshots/, artifacts/ per run
-```
+- [docs/dev-environment.md](docs/dev-environment.md) - self-hosted runner and local Dev environment
+- [docs/Agentic_SDLC_Orchestrator_-_URL_Shortener.pdf](docs/Agentic_SDLC_Orchestrator_-_URL_Shortener.pdf) - original write-up
