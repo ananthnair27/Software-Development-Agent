@@ -3,7 +3,7 @@
     python demo.py            # everything (about 30 s)
     python demo.py --quick    # only the three scenarios
 
-Works on Windows, macOS and Linux (Python 3.10+, `pip install -r requirements.txt`, no API keys needed).
+Works on Windows, macOS and Linux (Python 3.11+, `pip install -r requirements.txt`, no API keys needed).
 """
 
 from __future__ import annotations

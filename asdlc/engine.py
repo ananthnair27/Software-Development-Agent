@@ -21,14 +21,13 @@ import threading
 import time
 import traceback
 from dataclasses import asdict
-from pathlib import Path
 from typing import Annotated, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
 from . import tracing
 from . import workspace as ws
-from .approvals import APPROVED, DENIED, PENDING
+from .approvals import DENIED, PENDING
 from .context import Decision, PolicyViolation, RunContext, StageError, TransientError, fingerprint
 from .graph import Graph, GraphError, Stage
 
