@@ -8,16 +8,18 @@ agentic SDLC: requirements -> design -> plan -> implementation -> tests -> secur
 The product built by the agents is a **URL shortener** (create / redirect / analytics / expiry / abuse protection).
 The interesting part is the **orchestrator** (`asdlc/`) that builds and changes it.
 
-## Quick start (no installs, Python 3.10+)
+## Quick start (Python 3.10+)
 
 ```bash
+pip install -r requirements.txt     # langgraph, langchain-openai, langsmith
 python demo.py                      # 3 scenarios + human approvals + re-plan + 4 fault drills (~30 s)
 python -m unittest discover -s tests -t .              # orchestrator tests (32)
 cd workspace && python -m unittest discover -s tests -t .   # product tests (34)
 cd workspace && python -m shortener.server                   # run the URL shortener on :8080
 ```
 
-Windows: use `py` instead of `python`. Nothing to `pip install`: standard library only.
+Windows: use `py` instead of `python`. Offline mode needs no API keys; the URL shortener in `workspace/` is
+standard library only.
 
 ## What you get
 
@@ -26,7 +28,8 @@ Windows: use `py` instead of `python`. Nothing to `pip install`: standard librar
 | Requirement understanding, ambiguity | `asdlc/agents/requirements.py` (ambiguity lint + assumptions + human checkpoint) |
 | Task decomposition with dependencies | `asdlc/agents/planning.py`, `asdlc/graph.py::task_dag` (DAG, file-conflict edges, parallel waves) |
 | Codebase reasoning (brownfield) | `asdlc/agents/analysis.py` (AST scan, import graph, routes, tables, impact analysis) |
-| Orchestration: DAG, gates, parallel + join | `asdlc/sdlc.py`, `asdlc/graph.py`, `asdlc/engine.py` |
+| Orchestration: DAG, gates, parallel + join | `asdlc/sdlc.py`, `asdlc/graph.py`, `asdlc/engine.py` (compiled to a **LangGraph** `StateGraph`) |
+| Observability (optional) | **LangSmith** tracing, `asdlc/tracing.py` |
 | Cross-stage context + decision lineage | `asdlc/context.py` (`ctx.decide(..., based_on=[...])`) |
 | Human approval checkpoints | `asdlc/approvals.py` (evidence-bound approvals) |
 | Retries, fallback, rollback, safe stop | `asdlc/engine.py`, `asdlc/llm.py` (circuit breaker), `asdlc/workspace.py` |
@@ -63,8 +66,27 @@ python -m asdlc run brownfield --llm azure
 Or copy `.env.example` to `.env` (gitignored), fill it in, and load it with `set -a; source .env; set +a`.
 Never commit real keys.
 
+The Azure call goes through LangChain's `AzureChatOpenAI` (`langchain-openai`).
 Model output must match the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same
 policy checks, gates and approvals. If Azure is down, retries -> circuit breaker -> offline fallback.
+
+## Tracing with LangSmith (optional)
+
+LangSmith is the observability layer for the LangGraph run. It is off unless you set:
+
+```bash
+export LANGSMITH_TRACING=true
+export LANGSMITH_API_KEY=lsv2_...
+export LANGSMITH_PROJECT=asdlc          # optional
+python -m asdlc run brownfield --llm azure
+```
+
+Each `run`, `resume` or `revise` becomes one trace named `asdlc:<scenario>` (tagged with the scenario and
+LLM, with the run id in metadata). Inside it, every SDLC stage is a child run (the LangGraph node), and every
+model call is nested under its stage as `llm_call` (role, payload, validated JSON, retries, fallback); with
+`--llm azure` the `AzureChatOpenAI` call underneath also shows prompt, tokens and latency. Use it to debug
+prompts, compare runs and watch latency and cost. The hash-chained `runs/<id>/audit.jsonl` remains the
+system of record for approvals and policy decisions; LangSmith does not replace it.
 
 ## Docs
 

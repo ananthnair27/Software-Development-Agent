@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import audit as audit_mod
+from . import tracing
 from .agents.release import write_summary
 from .approvals import ApprovalGateway
 from .audit import AuditLog
@@ -48,7 +49,8 @@ def build_llm(kind: str, playbook, fault: str | None):
     if kind == "azure":
         azure = AzureOpenAIProvider.from_env()
         if azure is None:
-            raise SystemExit("--llm azure needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT")
+            raise SystemExit("--llm azure needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT "
+                             "(and: pip install -r requirements.txt)")
         return ResilientLLM(azure, fallback=offline, max_retries=2)
     return ResilientLLM(offline, fallback=None, max_retries=0)
 
@@ -78,7 +80,10 @@ def execute(run_id: str, opts: dict, interactive: bool = False) -> str:
     ctx.agent_version = _agent_version(opts)
     graph, optional = build_graph()
     engine = Engine(graph, ctx, optional)
-    status = engine.run()
+    try:
+        status = engine.run()
+    finally:
+        tracing.flush()
     history = update_history(RUNS / "metrics_history.json", run_id, opts["scenario"], status, metrics.summary())
     summary_path = write_summary(ctx, status, engine, RUNS / "metrics_history.json")
     _print_result(run_id, status, engine, ctx, summary_path, history)
@@ -102,6 +107,7 @@ def _print_result(run_id, status, engine, ctx, summary_path, history) -> None:
     print(f"\n  metrics: e2e={m['end_to_end_seconds']}s success_rate={m['stage_success_rate']} "
           f"retries={m['retries']} fallbacks={m['fallbacks']} rollbacks={m['rollbacks']} "
           f"policy_blocks={m['policy_blocks']} replans={m['replans']} reused={m['reused_stages']} mttr={m['mttr_seconds']}")
+    print(f"  tracing: {tracing.describe()}")
     print(f"  history: {history}")
     print(f"  summary: {ctx.run_dir / summary_path}\n")
 
@@ -200,6 +206,8 @@ def main(argv=None) -> int:
     if args.cmd == "graph":
         g, optional = build_graph()
         print(g.to_mermaid())
+        print("\nLangGraph (compiled):")
+        print(Engine(g, None, optional).compile().get_graph().draw_mermaid())
         print("\nparallel waves:", g.waves())
         print("optional (inserted at runtime):", list(optional))
         return 0

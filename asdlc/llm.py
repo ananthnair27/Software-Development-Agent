@@ -2,7 +2,7 @@
 
 * PlaybookProvider  - deterministic, offline. Replays reviewed responses from a
                       scenario playbook. Default: demos and CI never flake.
-* AzureOpenAIProvider - real model via Azure OpenAI chat completions (JSON mode).
+* AzureOpenAIProvider - real model via LangChain AzureChatOpenAI (JSON mode).
 * ResilientLLM      - bounded retries with backoff, then fallback provider.
 
 Every response is validated against a per-role contract before any agent uses
@@ -14,10 +14,9 @@ from __future__ import annotations
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 from typing import Optional
 
+from . import tracing
 from .context import StageError, TransientError
 
 # role -> required top-level keys of the JSON response (output contract)
@@ -61,14 +60,21 @@ class PlaybookProvider:
 
 
 class AzureOpenAIProvider:
+    """Real model: Azure OpenAI through LangChain's AzureChatOpenAI (JSON mode).
+
+    Retries are left to ResilientLLM (client max_retries=0) so the circuit breaker
+    sees every failure. With LangSmith tracing on, each call is a nested LLM run.
+    """
     name = "azure-openai"
 
     def __init__(self, endpoint: str, api_key: str, deployment: str, api_version: str = "2024-10-21",
                  timeout: float = 60.0) -> None:
-        self.url = (f"{endpoint.rstrip('/')}/openai/deployments/{deployment}/chat/completions"
-                    f"?api-version={api_version}")
-        self.api_key = api_key
-        self.timeout = timeout
+        from langchain_openai import AzureChatOpenAI   # imported lazily: offline mode needs no Azure SDK
+        self.deployment = deployment
+        self.chat = AzureChatOpenAI(
+            azure_endpoint=endpoint, api_key=api_key, azure_deployment=deployment, api_version=api_version,
+            temperature=0, timeout=timeout, max_retries=0,
+        ).bind(response_format={"type": "json_object"})
 
     @classmethod
     def from_env(cls) -> Optional["AzureOpenAIProvider"]:
@@ -79,28 +85,23 @@ class AzureOpenAIProvider:
         return cls(endpoint, key, deployment, os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"))
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
-        body = {
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
-                {"role": "user", "content": json.dumps(payload, default=str)[:60000]},
-            ],
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-        }
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "api-key": self.api_key})
+        import openai
+        messages = [
+            ("system", SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."),
+            ("human", json.dumps(payload, default=str)[:60000]),
+        ]
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read())
-        except urllib.error.HTTPError as err:
-            if err.code in (408, 429) or err.code >= 500:
-                raise TransientError(f"azure-openai HTTP {err.code}") from None
-            raise StageError(f"azure-openai HTTP {err.code}") from None
-        except (urllib.error.URLError, TimeoutError) as err:
-            raise TransientError(f"azure-openai unreachable: {err}") from None
+            msg = self.chat.invoke(messages, config={"run_name": f"azure:{role}",
+                                                     "metadata": {"role": role, "deployment": self.deployment}})
+        except (openai.APITimeoutError, openai.APIConnectionError) as err:
+            raise TransientError(f"azure-openai unreachable: {type(err).__name__}") from None
+        except openai.APIStatusError as err:
+            if err.status_code in (408, 429) or err.status_code >= 500:
+                raise TransientError(f"azure-openai HTTP {err.status_code}") from None
+            raise StageError(f"azure-openai HTTP {err.status_code}") from None
         try:
-            return json.loads(data["choices"][0]["message"]["content"])
-        except (KeyError, IndexError, ValueError):
+            return json.loads(msg.content)
+        except (TypeError, ValueError):
             raise StageError("azure-openai returned malformed content") from None
 
 
@@ -151,6 +152,8 @@ class ResilientLLM:
         if opened:
             ctx.audit.record("circuit_opened", stage, provider=self.primary.name, cooldown_s=self.cooldown_s)
 
+    @tracing.traceable(run_type="chain", name="llm_call",
+                       process_inputs=lambda i: {k: i.get(k) for k in ("role", "stage", "payload")})
     def generate(self, role: str, payload: dict, ctx, stage: str = "") -> dict:
         last: Optional[Exception] = None
         if not self._circuit_open():

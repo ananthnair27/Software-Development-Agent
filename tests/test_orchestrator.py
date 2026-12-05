@@ -279,6 +279,14 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(ran, ["review", "build"])
         self.assertEqual(ctx.metrics.replans, 1)
 
+    def test_compiles_to_langgraph_with_join(self):
+        from asdlc.sdlc import build_graph
+        g, optional = build_graph()
+        lg = Engine(g, None, optional).compile().get_graph()
+        self.assertEqual(set(lg.nodes) - {"__start__", "__end__"}, set(g.stages))
+        into_release = {e.source for e in lg.edges if e.target == "release_readiness"}
+        self.assertEqual(into_release, {"integration_tests", "security_review", "docs"})
+
     def test_kill_switch(self):
         tmp = Path(tempfile.mkdtemp())
         def first(ctx):
