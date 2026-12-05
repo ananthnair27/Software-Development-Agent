@@ -171,6 +171,22 @@ class WebUITests(unittest.TestCase):
         self.assertIn(rid, [r["run_id"] for r in runs["runs"]])
         self.assertEqual(self.request("POST", f"/api/runs/{rid}/resume", {})[0], 409)   # already completed
 
+        # "Behind the scenes": the whole audit log as Server-Sent Events, then 'idle' (the run has finished)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("GET", f"/api/runs/{rid}/events?after=0", headers={"Host": f"127.0.0.1:{self.port}"})
+        res = conn.getresponse()
+        self.assertEqual(res.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+        body = res.read().decode()
+        conn.close()
+        lines = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {\"seq\"")]
+        types = {e["type"] for e in lines}
+        self.assertTrue({"stage_started", "llm_call", "policy_passed", "gate", "approval", "run_finished"} <= types)
+        self.assertIn("event: idle", body)
+        seqs = [e["seq"] for e in lines]
+        self.assertEqual(seqs, sorted(seqs))
+        _, d, _ = self.request("GET", f"/api/runs/{rid}/events?after={seqs[-2]}")
+        self.assertEqual(d.count("event: activity"), 1)                       # resumes after Last-Event-ID
+
 
 
 class TraceLinkTests(unittest.TestCase):

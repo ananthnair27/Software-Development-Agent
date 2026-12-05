@@ -78,6 +78,22 @@
       <h3>Stages</h3>
       <ol id="stages" class="stages"></ol>
 
+      <h3>Behind the scenes <span id="act-live" class="live" hidden>● live</span></h3>
+      <p class="hint">Every event the run records, streamed from its audit log as it happens: stages, model calls
+        and tokens, policy checks, gates, approvals.</p>
+      <div class="act-bar">
+        <select id="act-stage" aria-label="Stage"><option value="">All stages</option></select>
+        <label><input type="checkbox" data-cat="stage" checked> Stages</label>
+        <label><input type="checkbox" data-cat="model" checked> Model calls</label>
+        <label><input type="checkbox" data-cat="policy" checked> Policy</label>
+        <label><input type="checkbox" data-cat="gate" checked> Gates</label>
+        <label><input type="checkbox" data-cat="approval" checked> Approvals</label>
+        <label><input type="checkbox" data-cat="run" checked> Run</label>
+        <label><input type="checkbox" data-cat="decision"> Decisions</label>
+      </div>
+      <p id="act-totals" class="totals"></p>
+      <ol id="activity" class="activity"></ol>
+
       <h3>Artifacts</h3>
       <div id="artifacts" class="artifact-list"></div>
       <pre id="artifact-view" class="viewer" hidden></pre>

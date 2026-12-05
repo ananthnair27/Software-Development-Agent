@@ -12,6 +12,12 @@ let current = null;          // selected run id
 let selectedArtifact = null;
 let timer = null;
 let runsCache = [];
+// "Behind the scenes" activity, streamed with Server-Sent Events
+const MAX_EVENTS = 5000;
+let actSource = null;
+let actRun = null;
+let actLastSeq = 0;
+let actEvents = [];
 
 async function api(path, body) {
   const opts = body === undefined ? {} : {
@@ -137,6 +143,7 @@ async function loadRuns() {
 }
 
 function select(runId) {
+  if (runId !== actRun) openActivity(runId, true);
   current = runId;
   selectedArtifact = null;
   $("artifact-view").hidden = true;
@@ -192,6 +199,7 @@ function render(d) {
   }
   $("run-reason").textContent = !d.working && d.stop_reason ? `Stopped: ${d.stop_reason}` : "";
 
+  if (d.working && !actSource) openActivity(d.run_id, false);   // resumed after an approval: stream again
   $("stop").hidden = !d.working;
   $("resume").hidden = d.working || d.pending.length > 0 || !["failed", "safe_stopped", "interrupted"].includes(d.status);
 
@@ -258,6 +266,84 @@ function renderApprovals(d) {
   }
 }
 
+// ------------------------------------------------------------------ behind the scenes (SSE)
+function openActivity(runId, reset) {
+  if (actSource) { actSource.close(); actSource = null; }
+  if (reset) {
+    actRun = runId; actLastSeq = 0; actEvents = [];
+    $("activity").replaceChildren();
+    const sel = $("act-stage");
+    sel.replaceChildren(new Option("All stages", ""));
+  }
+  const src = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?after=${actLastSeq}`);
+  actSource = src;
+  $("act-live").hidden = false;
+  src.addEventListener("activity", (msg) => {
+    if (src !== actSource) return;
+    addActivity(JSON.parse(msg.data));
+  });
+  src.addEventListener("idle", () => {
+    src.close();
+    if (src === actSource) { actSource = null; $("act-live").hidden = true; }
+  });
+  src.onerror = () => {   // server gone: stop; the regular status poll reopens the stream if the run works again
+    src.close();
+    if (src === actSource) { actSource = null; $("act-live").hidden = true; }
+  };
+  renderTotals();
+}
+
+function actVisible(e) {
+  const stage = $("act-stage").value;
+  const box = document.querySelector(`.act-bar input[data-cat="${e.category}"]`);
+  return (!stage || e.stage === stage) && (box ? box.checked : true);
+}
+
+function addActivity(e) {
+  if (e.seq <= actLastSeq) return;
+  actLastSeq = e.seq;
+  actEvents.push(e);
+  const list = $("activity");
+  if (actEvents.length > MAX_EVENTS) { actEvents.shift(); list.firstElementChild?.remove(); }
+  if (e.stage && ![...$("act-stage").options].some((o) => o.value === e.stage)) {
+    $("act-stage").append(new Option(e.stage, e.stage));
+  }
+  const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 20;
+  const li = el("li", `lv-${e.level} cat-${e.category}`);
+  const time = e.ts ? new Date(e.ts).toLocaleTimeString([], { hour12: false }) : "";
+  li.append(el("span", "t", time), el("span", "s", e.stage || "run"), el("span", "x", e.text));
+  li.title = `#${e.seq} ${e.type}`;
+  li.hidden = !actVisible(e);
+  li.dataset.idx = String(e.seq);
+  list.append(li);
+  if (atBottom) list.scrollTop = list.scrollHeight;
+  renderTotals();
+}
+
+function refilterActivity() {
+  const bySeq = new Map(actEvents.map((e) => [String(e.seq), e]));
+  for (const li of $("activity").children) li.hidden = !actVisible(bySeq.get(li.dataset.idx));
+}
+
+function renderTotals() {
+  let calls = 0, tin = 0, tout = 0, secs = 0, pol = 0, polWarn = 0, polBlock = 0, gOk = 0, gBad = 0;
+  for (const e of actEvents) {
+    if (e.type === "llm_call") {
+      calls++; secs += e.seconds || 0;
+      tin += (e.tokens && e.tokens.input_tokens) || 0; tout += (e.tokens && e.tokens.output_tokens) || 0;
+    } else if (e.type === "policy_passed") pol++;
+    else if (e.type === "policy_warning") polWarn++;
+    else if (e.type === "policy_block") polBlock++;
+    else if (e.type === "gate") { if (e.level === "ok") gOk++; else gBad++; }
+  }
+  const fmt = (n) => n.toLocaleString();
+  const parts = [`${calls} model call${calls === 1 ? "" : "s"} (${secs.toFixed(1)} s)`];
+  if (tin || tout) parts.push(`${fmt(tin)} in / ${fmt(tout)} out tokens`);
+  parts.push(`policy: ${pol} passed, ${polWarn} warnings, ${polBlock} blocked`);
+  parts.push(`gates: ${gOk} passed, ${gBad} failed`);
+  $("act-totals").textContent = actEvents.length ? parts.join(" · ") : "No events yet.";
+}
+
 async function showArtifact(name, quiet) {
   selectedArtifact = name;
   for (const b of $("artifacts").children) b.classList.toggle("sel", b.textContent === name);
@@ -301,6 +387,8 @@ async function boot() {
   $("run-form").addEventListener("submit", startRun);
   $("stop").addEventListener("click", () => control("stop"));
   $("resume").addEventListener("click", () => control("resume"));
+  $("act-stage").addEventListener("change", refilterActivity);
+  document.querySelectorAll(".act-bar input").forEach((i) => i.addEventListener("change", refilterActivity));
   await loadRuns();
   refreshForm();
   const m = location.hash.match(/run=([^&]+)/);

@@ -31,6 +31,7 @@ def _run_task(ctx, task: dict, log: ws.ChangeLog) -> dict:
     edits = [ws.Edit.from_dict(e | {"task": task["id"]}) for e in resp["edits"]]
     # 1) validate the whole edit set on a virtual copy: a rejected task writes nothing
     virtual: dict[str, str] = {}
+    warnings = approved = 0
     for e in edits:
         current = virtual[e.path] if e.path in virtual else ws.read(ctx.workspace, e.path)
         findings = ctx.policy.check_path(e.path)
@@ -42,14 +43,19 @@ def _run_task(ctx, task: dict, log: ws.ChangeLog) -> dict:
             raise TransientError(f"task {task['id']}: {err}") from None  # a model may produce a better edit
         findings += ctx.policy.scan_text(e.path, _added_text(current or "", new))
         blocking = ctx.policy.blocking(findings)
-        gated = [f for f in ctx.policy.needs_approval(findings) if not _approved(ctx, "high-risk-change")]
+        needs = ctx.policy.needs_approval(findings)
+        gated = [f for f in needs if not _approved(ctx, "high-risk-change")]
         if blocking or gated:
             raise PolicyViolation(blocking + [dict(f, severity="block", message=f["message"] + " (no approval on record)")
                                              for f in gated])
+        approved += len(needs)
         for f in findings:
             if f["severity"] == "warn":
+                warnings += 1
                 ctx.audit.record("policy_warning", "implement", finding=f)
         virtual[e.path] = new
+    ctx.audit.record("policy_passed", "implement", task=task["id"], files=sorted(virtual), edits=len(edits),
+                     warnings=warnings, approved_findings=approved)
     # 2) write
     for path, new in virtual.items():
         ws.write(ctx.workspace, path, new, log)
