@@ -29,6 +29,7 @@ CONTRACTS: dict[str, list[str]] = {
     "design": ["components", "decisions", "api_changes", "data_changes"],
     "planner": ["tasks"],
     "implementer": ["edits"],
+    "repair": ["edits"],           # implementer's fix loop: same edit contract, sees the failing checks
     "threat_model": ["threats"],   # model-written only for free-text requirements (playbooks/custom.py)
 }
 
@@ -46,8 +47,18 @@ SYSTEM_PROMPTS = {
     "planner": "You are a tech lead. Decompose into small tasks with explicit dependencies, files touched and "
                "risk (low/medium/high). Reply with JSON only.",
     "implementer": "You are a careful senior engineer. Return edits as JSON: {edits:[{path, op: create|replace|"
-                   "append, find, content}]}. 'find' must match the current file exactly once. Never add "
+                   "append, find, content}]}. 'find' must match the current file exactly once. Follow 'context': keep the "
+                   "names the existing code uses (e.g. path parameters) and keep openapi.yaml in step with the "
+                   "routes. Never add "
                    "secrets, eval/exec, shell=True or string-formatted SQL. Reply with JSON only.",
+    "repair": "You are a careful senior engineer fixing a change that fails its checks. You get the failing "
+              "checks (test names, test output, API contract drift), the current files and the requirement. "
+              "Return {explanation, edits:[{path, op: create|replace|append, find, content}]} with the smallest "
+              "edits that make every check pass. Fix the code or a wrong test, but never delete, skip or weaken a "
+              "test that checks the requirement. Keep the names the existing code uses (e.g. the {code} path "
+              "parameter); openapi.yaml must list exactly the routes in shortener/api.py. 'find' must match the "
+              "current file exactly once. Never add secrets, eval/exec, shell=True or string-formatted SQL. "
+              "Reply with JSON only.",
     "threat_model": "You are an application security engineer. Build a STRIDE-lite threat model for the spec and "
                     "plan: {threats:[{threat, stride, severity: low|medium|high, mitigation, task}]} where 'task' "
                     "is the id of the plan task that mitigates it (or null). Reply with JSON only.",
