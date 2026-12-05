@@ -1,0 +1,177 @@
+"""LLM providers behind one small interface.
+
+* PlaybookProvider  - deterministic, offline. Replays reviewed responses from a
+                      scenario playbook. Default: demos and CI never flake.
+* AzureOpenAIProvider - real model via Azure OpenAI chat completions (JSON mode).
+* ResilientLLM      - bounded retries with backoff, then fallback provider.
+
+Every response is validated against a per-role contract before any agent uses
+it. The model never touches files: it only returns data.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from typing import Optional
+
+from .context import StageError, TransientError
+
+# role -> required top-level keys of the JSON response (output contract)
+CONTRACTS: dict[str, list[str]] = {
+    "requirements": ["title", "functional", "nonfunctional", "acceptance", "assumptions", "out_of_scope", "entities"],
+    "design": ["components", "decisions", "api_changes", "data_changes"],
+    "planner": ["tasks"],
+    "implementer": ["edits"],
+}
+
+SYSTEM_PROMPTS = {
+    "requirements": "You are a senior business analyst. Normalise the requirement into a precise engineering "
+                    "spec. List every ambiguity as an assumption with a safe default. Reply with JSON only.",
+    "design": "You are a staff software architect. Propose the minimal design change. Record each decision "
+              "with alternatives considered. Reply with JSON only.",
+    "planner": "You are a tech lead. Decompose into small tasks with explicit dependencies, files touched and "
+               "risk (low/medium/high). Reply with JSON only.",
+    "implementer": "You are a careful senior engineer. Return edits as JSON: {edits:[{path, op: create|replace|"
+                   "append, find, content}]}. 'find' must match the current file exactly once. Never add "
+                   "secrets, eval/exec, shell=True or string-formatted SQL. Reply with JSON only.",
+}
+
+
+def validate_contract(role: str, data: object) -> dict:
+    if not isinstance(data, dict):
+        raise StageError(f"{role}: model output is not a JSON object")
+    missing = [k for k in CONTRACTS.get(role, []) if k not in data]
+    if missing:
+        raise StageError(f"{role}: model output missing keys {missing}")
+    return data
+
+
+class PlaybookProvider:
+    name = "playbook-offline"
+
+    def __init__(self, playbook) -> None:
+        self.playbook = playbook
+
+    def generate(self, role: str, payload: dict, ctx) -> dict:
+        return self.playbook.respond(role, payload, ctx)
+
+
+class AzureOpenAIProvider:
+    name = "azure-openai"
+
+    def __init__(self, endpoint: str, api_key: str, deployment: str, api_version: str = "2024-10-21",
+                 timeout: float = 60.0) -> None:
+        self.url = (f"{endpoint.rstrip('/')}/openai/deployments/{deployment}/chat/completions"
+                    f"?api-version={api_version}")
+        self.api_key = api_key
+        self.timeout = timeout
+
+    @classmethod
+    def from_env(cls) -> Optional["AzureOpenAIProvider"]:
+        endpoint, key = os.environ.get("AZURE_OPENAI_ENDPOINT"), os.environ.get("AZURE_OPENAI_API_KEY")
+        deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT")
+        if not (endpoint and key and deployment):
+            return None
+        return cls(endpoint, key, deployment, os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"))
+
+    def generate(self, role: str, payload: dict, ctx) -> dict:
+        body = {
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
+                {"role": "user", "content": json.dumps(payload, default=str)[:60000]},
+            ],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        }
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "api-key": self.api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as err:
+            if err.code in (408, 429) or err.code >= 500:
+                raise TransientError(f"azure-openai HTTP {err.code}") from None
+            raise StageError(f"azure-openai HTTP {err.code}") from None
+        except (urllib.error.URLError, TimeoutError) as err:
+            raise TransientError(f"azure-openai unreachable: {err}") from None
+        try:
+            return json.loads(data["choices"][0]["message"]["content"])
+        except (KeyError, IndexError, ValueError):
+            raise StageError("azure-openai returned malformed content") from None
+
+
+class OutageProvider:
+    """Fault injection: simulates a model endpoint that is down."""
+    name = "simulated-outage"
+
+    def generate(self, role: str, payload: dict, ctx) -> dict:
+        raise TransientError("LLM endpoint timeout (injected fault)")
+
+
+class ResilientLLM:
+    """Retry with exponential backoff -> circuit breaker -> fallback provider.
+
+    After `breaker_threshold` consecutive failed calls the circuit opens and calls go
+    straight to the fallback for `cooldown_s` seconds (no wasted retries during an outage).
+    Then one trial call is allowed (half-open); success closes the circuit again.
+    """
+
+    def __init__(self, primary, fallback=None, max_retries: int = 2, backoff: float = 0.05,
+                 breaker_threshold: int = 2, cooldown_s: float = 30.0) -> None:
+        self.primary, self.fallback = primary, fallback
+        self.max_retries, self.backoff = max_retries, backoff
+        self.breaker_threshold, self.cooldown_s = breaker_threshold, cooldown_s
+        self._consecutive_failures = 0
+        self._opened_at: Optional[float] = None
+        self._lock = __import__("threading").Lock()
+
+    @property
+    def name(self) -> str:
+        return self.primary.name + (f" -> fallback:{self.fallback.name}" if self.fallback else "")
+
+    def _circuit_open(self) -> bool:
+        with self._lock:
+            return self._opened_at is not None and time.monotonic() - self._opened_at < self.cooldown_s
+
+    def _on_result(self, ok: bool, ctx, stage: str) -> None:
+        with self._lock:
+            if ok:
+                self._consecutive_failures, self._opened_at = 0, None
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self.breaker_threshold and self._opened_at is None:
+                self._opened_at = time.monotonic()
+                opened = True
+            else:
+                opened = False
+        if opened:
+            ctx.audit.record("circuit_opened", stage, provider=self.primary.name, cooldown_s=self.cooldown_s)
+
+    def generate(self, role: str, payload: dict, ctx, stage: str = "") -> dict:
+        last: Optional[Exception] = None
+        if not self._circuit_open():
+            for attempt in range(self.max_retries + 1):
+                try:
+                    result = validate_contract(role, self.primary.generate(role, payload, ctx))
+                    self._on_result(True, ctx, stage)
+                    return result
+                except TransientError as err:
+                    last = err
+                    ctx.audit.record("llm_retry", stage, provider=self.primary.name, attempt=attempt + 1,
+                                     error=str(err))
+                    if attempt < self.max_retries:
+                        ctx.metrics.inc("retries")
+                        time.sleep(self.backoff * (2 ** attempt))
+            self._on_result(False, ctx, stage)
+        else:
+            last = TransientError("circuit open")
+        if self.fallback is None:
+            raise TransientError(f"LLM unavailable: {last}")
+        ctx.audit.record("llm_fallback", stage, from_provider=self.primary.name, to_provider=self.fallback.name,
+                         reason=str(last))
+        ctx.metrics.inc("fallbacks")
+        return validate_contract(role, self.fallback.generate(role, payload, ctx))

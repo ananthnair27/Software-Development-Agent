@@ -1,0 +1,206 @@
+"""Command line interface.
+
+  python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
+                                 [--answers FILE] [--fault KIND] [--llm offline|azure]
+  python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
+  python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
+  python -m asdlc stop    <run_id>                       # kill switch: safe stop at next boundary
+  python -m asdlc status  <run_id>
+  python -m asdlc verify-audit <run_id>
+  python -m asdlc metrics
+  python -m asdlc graph
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from . import audit as audit_mod
+from .agents.release import write_summary
+from .approvals import ApprovalGateway
+from .audit import AuditLog
+from .context import RunContext
+from .engine import Engine
+from .llm import AzureOpenAIProvider, OutageProvider, PlaybookProvider, ResilientLLM
+from .metrics import Metrics, update_history
+from .policy import Policy
+from .sdlc import build_graph
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNS = ROOT / "runs"
+FAULTS = ["flaky-tests", "llm-outage", "bad-patch", "secret-leak"]
+
+
+def load_playbook(name: str):
+    sys.path.insert(0, str(ROOT))
+    return importlib.import_module(f"playbooks.{name}").Playbook()
+
+
+def build_llm(kind: str, playbook, fault: str | None):
+    offline = PlaybookProvider(playbook)
+    if fault == "llm-outage":
+        return ResilientLLM(OutageProvider(), fallback=offline, max_retries=2)
+    if kind == "azure":
+        azure = AzureOpenAIProvider.from_env()
+        if azure is None:
+            raise SystemExit("--llm azure needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT")
+        return ResilientLLM(azure, fallback=offline, max_retries=2)
+    return ResilientLLM(offline, fallback=None, max_retries=0)
+
+
+def _agent_version(opts: dict) -> str:
+    """Changing a prompt/playbook, the model, or the agent code invalidates cached stage outputs."""
+    import hashlib
+    h = hashlib.sha256(opts.get("llm", "offline").encode())
+    for f in sorted([ROOT / "playbooks" / f"{opts['scenario']}.py", ROOT / "playbooks" / "base.py",
+                     *(ROOT / "asdlc" / "agents").glob("*.py")]):
+        h.update(f.read_bytes())
+    return h.hexdigest()[:12]
+
+
+def execute(run_id: str, opts: dict, interactive: bool = False) -> str:
+    run_dir = RUNS / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    playbook = load_playbook(opts["scenario"])
+    policy = Policy.load(ROOT / "policy" / "policy.json")
+    approvals = ApprovalGateway(run_dir, "interactive" if interactive else "file",
+                                Path(opts["approvals"]) if opts.get("approvals") else None)
+    audit = AuditLog(run_dir / "audit.jsonl", run_id)
+    metrics = Metrics()
+    ctx = RunContext(run_id, opts["scenario"], run_dir, Path(opts["workspace"]), policy=policy, approvals=approvals,
+                     audit=audit, metrics=metrics, llm=build_llm(opts.get("llm", "offline"), playbook, opts.get("fault")),
+                     playbook=playbook, options=opts)
+    ctx.agent_version = _agent_version(opts)
+    graph, optional = build_graph()
+    engine = Engine(graph, ctx, optional)
+    status = engine.run()
+    history = update_history(RUNS / "metrics_history.json", run_id, opts["scenario"], status, metrics.summary())
+    summary_path = write_summary(ctx, status, engine, RUNS / "metrics_history.json")
+    _print_result(run_id, status, engine, ctx, summary_path, history)
+    return status
+
+
+def _print_result(run_id, status, engine, ctx, summary_path, history) -> None:
+    icon = {"succeeded": "OK ", "skipped": "-- ", "failed": "XX ", "blocked": "!! ",
+            "awaiting_approval": "?? ", "pending": ".. ", "running": ">> ", "rolled_back": "<< "}
+    print(f"\n=== run {run_id} [{ctx.scenario}] -> {status.upper()} ===")
+    recs = {**engine.prior, **engine.records}
+    for name in engine.graph.topo_order():
+        r = recs.get(name, {})
+        note = (r.get("error", "") or "") if engine.status.get(name) in ("failed", "blocked") else ""
+        print(f"  {icon.get(engine.status.get(name), '   ')}{name:<20} attempts={r.get('attempts', 0)} {note[:80]}")
+    if engine.stop_reason:
+        print(f"\n  safe stop: {engine.stop_reason}")
+        for cp in sorted(ctx.approvals.pending()):
+            print(f"  -> python -m asdlc approve {run_id} {cp} --by <your-name>  &&  python -m asdlc resume {run_id}")
+    m = ctx.metrics.summary()
+    print(f"\n  metrics: e2e={m['end_to_end_seconds']}s success_rate={m['stage_success_rate']} "
+          f"retries={m['retries']} fallbacks={m['fallbacks']} rollbacks={m['rollbacks']} "
+          f"policy_blocks={m['policy_blocks']} replans={m['replans']} reused={m['reused_stages']} mttr={m['mttr_seconds']}")
+    print(f"  history: {history}")
+    print(f"  summary: {ctx.run_dir / summary_path}\n")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="asdlc", description="Agentic SDLC orchestrator")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("scenario", choices=["greenfield", "brownfield", "ambiguous"])
+    r.add_argument("--workspace", default=str(ROOT / "workspace"))
+    r.add_argument("--run-id")
+    r.add_argument("--approvals", help="pre-approval JSON (unattended demo/CI)")
+    r.add_argument("--interactive", action="store_true", help="ask for approvals in the terminal")
+    r.add_argument("--answers", help="JSON file with answers to clarification questions")
+    r.add_argument("--fault", choices=FAULTS)
+    r.add_argument("--llm", choices=["offline", "azure"], default="offline")
+
+    for name in ("resume", "revise"):
+        s = sub.add_parser(name)
+        s.add_argument("run_id")
+        s.add_argument("--answers")
+        s.add_argument("--approvals")
+        s.add_argument("--interactive", action="store_true")
+    a = sub.add_parser("approve")
+    a.add_argument("run_id")
+    a.add_argument("checkpoint")
+    a.add_argument("--by", required=True)
+    a.add_argument("--deny", action="store_true")
+    a.add_argument("--note", default="")
+    for name in ("status", "verify-audit", "stop"):
+        sub.add_parser(name).add_argument("run_id")
+    sub.add_parser("metrics")
+    sub.add_parser("graph")
+    args = p.parse_args(argv)
+
+    if args.cmd == "run":
+        run_id = args.run_id or f"{args.scenario}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        opts = {"scenario": args.scenario, "workspace": str(Path(args.workspace).resolve()), "llm": args.llm,
+                "approvals": args.approvals, "fault": args.fault,
+                "answers": json.loads(Path(args.answers).read_text()) if args.answers else {}}
+        if (RUNS / run_id / "state.json").exists():
+            raise SystemExit(f"run {run_id} exists; use resume")
+        RUNS.mkdir(exist_ok=True)
+        status = execute(run_id, opts, args.interactive)
+        return 0 if status == "completed" else 2
+    if args.cmd in ("resume", "revise"):
+        state = json.loads((RUNS / args.run_id / "state.json").read_text())
+        opts = state["options"]
+        opts = {k: v for k, v in opts.items() if not k.startswith("_")}
+        opts["fault"] = None  # faults are one-shot demonstrations
+        if args.answers:
+            opts["answers"] = json.loads(Path(args.answers).read_text())
+        if args.approvals:
+            opts["approvals"] = args.approvals
+        (RUNS / args.run_id / "STOP").unlink(missing_ok=True)
+        status = execute(args.run_id, opts, args.interactive)
+        return 0 if status == "completed" else 2
+    if args.cmd == "approve":
+        run_dir = RUNS / args.run_id
+        gw = ApprovalGateway(run_dir)
+        state = json.loads((run_dir / "state.json").read_text())
+        try:
+            entry = gw.decide_pending(args.checkpoint, "denied" if args.deny else "approved", args.by, args.note)
+        except KeyError as err:
+            raise SystemExit(str(err)) from None
+        AuditLog(run_dir / "audit.jsonl", args.run_id).record("approval_recorded", actor=args.by,
+                                                             checkpoint=args.checkpoint, **entry)
+        print(f"{args.checkpoint}: {entry['decision']} by {args.by} (run status was {state['status']})")
+        return 0
+    if args.cmd == "stop":
+        (RUNS / args.run_id / "STOP").write_text("stop requested\n")
+        print("kill switch set; the run stops safely at the next stage boundary")
+        return 0
+    if args.cmd == "status":
+        state = json.loads((RUNS / args.run_id / "state.json").read_text())
+        print(json.dumps({"status": state["status"], "stop_reason": state["stop_reason"],
+                          "stages": {k: v["status"] for k, v in state["stages"].items()}}, indent=2))
+        return 0
+    if args.cmd == "verify-audit":
+        ok, msg = audit_mod.verify(RUNS / args.run_id / "audit.jsonl")
+        print(("OK: " if ok else "TAMPERED: ") + msg)
+        return 0 if ok else 1
+    if args.cmd == "metrics":
+        from .metrics import aggregate
+        path = RUNS / "metrics_history.json"
+        inv = json.loads(path.read_text()) if path.exists() else []
+        print(f"{'run':<22}{'status':<14}{'invocations':>12}{'retries':>9}{'rollbacks':>10}{'fallbacks':>10}"
+              f"{'blocks':>8}{'mttr_s':>9}{'active_s':>10}")
+        for rid in dict.fromkeys(r["run_id"] for r in inv):
+            a = aggregate(inv, rid)
+            status = [r["status"] for r in inv if r["run_id"] == rid][-1]
+            print(f"{rid:<22}{status:<14}{a['invocations']:>12}{a['retries']:>9}{a['rollbacks']:>10}"
+                  f"{a['fallbacks']:>10}{a['policy_blocks']:>8}{str(a['mttr_seconds']):>9}{a['agent_active_seconds']:>10}")
+        print("\nOVERALL:", json.dumps(aggregate(inv), indent=2))
+        return 0
+    if args.cmd == "graph":
+        g, optional = build_graph()
+        print(g.to_mermaid())
+        print("\nparallel waves:", g.waves())
+        print("optional (inserted at runtime):", list(optional))
+        return 0
+    return 1

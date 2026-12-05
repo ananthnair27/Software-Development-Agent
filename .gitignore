@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.db
+*.db-*
+runs/
+workspace_faults/
+.env
+.env.*
+!.env.example

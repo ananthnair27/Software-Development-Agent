@@ -1,0 +1,5 @@
+{
+  "faster_scope": "none - a per-node cache breaks expiry/delete consistency; revisit with shared Redis",
+  "rate_limit_per_minute": 5,
+  "safety_scope": "Reject unsafe targets (private/loopback/link-local IPs, localhost-style names, credentials in URL) and rate-limit link creation per client"
+}
