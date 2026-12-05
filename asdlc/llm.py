@@ -19,6 +19,7 @@ from typing import Optional
 
 from . import tracing
 from .context import StageError, TransientError
+from .contracts import ContractError, normalize, shape_hint
 
 # role -> required top-level keys of the JSON response (output contract)
 CONTRACTS: dict[str, list[str]] = {
@@ -27,6 +28,12 @@ CONTRACTS: dict[str, list[str]] = {
     "planner": ["tasks"],
     "implementer": ["edits"],
     "threat_model": ["threats"],   # model-written only for free-text requirements (playbooks/custom.py)
+}
+
+# contract keys a model may leave out when it has nothing to say (they default to an empty list)
+OPTIONAL_LISTS: dict[str, tuple[str, ...]] = {
+    "requirements": ("nonfunctional", "assumptions", "out_of_scope", "entities"),
+    "design": ("decisions", "api_changes", "data_changes"),
 }
 
 SYSTEM_PROMPTS = {
@@ -47,17 +54,21 @@ SYSTEM_PROMPTS = {
 
 def messages(role: str, payload: dict) -> list[dict]:
     """The chat messages a model sees for one request (also what the offline replay stands in for)."""
-    return [{"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
+    return [{"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}." + shape_hint(role)},
             {"role": "user", "content": json.dumps(payload, default=str)[:60000]}]
 
 
 def validate_contract(role: str, data: object) -> dict:
+    """Repair the shapes a real model commonly returns (asdlc/contracts.py), then check the required keys.
+
+    ContractError is transient: ResilientLLM asks the model again, then falls back (or the stage fails with
+    a message that says which field was wrong, instead of a crash deep inside an agent)."""
     if not isinstance(data, dict):
-        raise StageError(f"{role}: model output is not a JSON object")
-    missing = [k for k in CONTRACTS.get(role, []) if k not in data]
+        raise ContractError(f"{role}: model output is not a JSON object")
+    missing = [k for k in CONTRACTS.get(role, []) if k not in data and k not in OPTIONAL_LISTS.get(role, ())]
     if missing:
-        raise StageError(f"{role}: model output missing keys {missing}")
-    return data
+        raise ContractError(f"{role}: model output missing keys {missing}")
+    return normalize(role, data)
 
 
 class PlaybookProvider:
@@ -97,7 +108,7 @@ class _ChatJSONProvider:
         try:
             return json.loads(msg.content)
         except (TypeError, ValueError):
-            raise StageError(f"{self.name} returned malformed content") from None
+            raise ContractError(f"{self.name} returned content that is not valid JSON") from None
 
 
 class AzureOpenAIProvider(_ChatJSONProvider):
@@ -234,7 +245,7 @@ class ResilientLLM:
         else:
             last = TransientError("circuit open")
         if self.fallback is None:
-            raise TransientError(f"LLM unavailable: {last}")
+            raise TransientError(f"model call failed after retries: {last}")
         ctx.audit.record("llm_fallback", stage, from_provider=self.primary.name, to_provider=self.fallback.name,
                          reason=str(last))
         ctx.metrics.inc("fallbacks")

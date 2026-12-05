@@ -53,7 +53,7 @@ class OpenAIProviderTests(unittest.TestCase):
                 with self.assertRaises(kind):
                     p.generate("planner", {}, None)
         with mock.patch("asdlc.llm.tracing.outside_graph_callbacks", return_value=AIMessage(content="not json")):
-            with self.assertRaisesRegex(StageError, "openai returned malformed content"):
+            with self.assertRaisesRegex(TransientError, "openai returned content that is not valid JSON"):
                 p.generate("planner", {}, None)
 
 

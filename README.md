@@ -161,6 +161,7 @@ codebase_analysis ---------------------/                                        
 | `sdlc.py` | Builds the standard SDLC graph above, and the optional `change_review` / `threat_model` stages. |
 | `context.py` | Shared run context: stage outputs, decision lineage (`ctx.decide(..., based_on=[...])`), artifacts, input fingerprints and the error types (`StageError`, `TransientError`, `PolicyViolation`). |
 | `llm.py` | LLM providers behind one interface: `PlaybookProvider` (offline), `OpenAIProvider` (LangChain `ChatOpenAI`, JSON mode), `AzureOpenAIProvider` (LangChain `AzureChatOpenAI`, JSON mode), `OutageProvider` (fault drill) and `ResilientLLM` (retries, circuit breaker, fallback). Validates every response against per-role JSON `CONTRACTS`. |
+| `contracts.py` | The exact JSON shape each model role must return (shown to the model) and a normaliser that repairs common real-model shapes (strings for objects, objects keyed by id, single values for lists, alternative key names) or fails with the field that is wrong. |
 | `policy.py` | Loads `policy/policy.json` and checks every proposed edit *before* it is written: block / approval / warn rules, forbidden and protected paths, change-size limits, dependency allowlist. |
 | `approvals.py` | Human approval gateway: interactive (terminal) or file-based (`runs/<id>/approvals.json` + optional pre-approval file). Approvals are bound to the evidence they were given for. |
 | `audit.py` | Append-only, hash-chained audit log (`runs/<id>/audit.jsonl`). Editing or deleting any line breaks the chain; `verify()` reports the first bad record. |
@@ -216,6 +217,7 @@ must return, so swapping in OpenAI or Azure OpenAI changes *who writes* the JSON
 | `test_e2e.py` | Runs the real SDLC graph through the CLI in a temporary workspace. |
 | `test_free_text.py` | `--requirement`: refused offline or without model settings; full governed runs with a fake OpenAI and Azure model; a model outage fails safely. |
 | `test_llm_providers.py` | OpenAI and Azure providers: settings from the environment, JSON mode, no temperature for OpenAI, error mapping (retry vs stop). No network. |
+| `test_contracts.py` | Messy real-model output shapes are normalised (or rejected with the field named), asked again when malformed, and a full run with messy OpenAI output succeeds. |
 | `test_web_ui.py` | The web UI's API and local-only guards, and a real greenfield run started and approved through it. |
 
 ### `workspace/` - the URL shortener (agent output)
@@ -476,7 +478,7 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 53 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 60 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```
