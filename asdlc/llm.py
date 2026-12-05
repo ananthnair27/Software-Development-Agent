@@ -85,6 +85,27 @@ class PlaybookProvider:
         return result
 
 
+def http_detail(err) -> str:
+    """' for POST <url> (model m): <body> [request id]' for an HTTP error, so a 404 or 401 says what was called.
+    The key is never part of it (it travels in a header); the body is masked like traces are."""
+    parts = []
+    request = getattr(err, "request", None)
+    if request is not None:
+        parts.append(f" for {request.method} {request.url}")
+    response = getattr(err, "response", None)
+    if response is not None:
+        try:
+            body = " ".join(response.text.split())[:400]
+        except Exception:  # noqa: BLE001 - a body we cannot read adds nothing
+            body = ""
+        if body:
+            parts.append(f": {tracing.mask_text(body)}")
+        rid = response.headers.get("langfuse-request-id") or response.headers.get("x-request-id")
+        if rid:
+            parts.append(f" [request id {rid}]")
+    return "".join(parts)
+
+
 class _ChatJSONProvider:
     """A LangChain chat model in JSON mode. Retries are left to ResilientLLM (client max_retries=0) so the
     circuit breaker sees every failure. With Langfuse tracing on, each call is a nested generation."""
@@ -110,9 +131,10 @@ class _ChatJSONProvider:
         except (openai.APITimeoutError, openai.APIConnectionError) as err:
             raise TransientError(f"{self.name} unreachable: {type(err).__name__}") from None
         except openai.APIStatusError as err:
+            detail = f"{self.name} HTTP {err.status_code}{http_detail(err)}"
             if err.status_code in (408, 429) or err.status_code >= 500:
-                raise TransientError(f"{self.name} HTTP {err.status_code}") from None
-            raise StageError(f"{self.name} HTTP {err.status_code}") from None
+                raise TransientError(detail) from None
+            raise StageError(detail) from None
         usage = getattr(msg, "usage_metadata", None) or {}
         self._local.usage = {k: int(usage[k]) for k in ("input_tokens", "output_tokens", "total_tokens")
                              if isinstance(usage.get(k), (int, float))} or None
@@ -178,20 +200,34 @@ class OpenAIProvider(_ChatJSONProvider):
 
 
 class LangfuseGatewayProvider(OpenAIProvider):
-    """OpenAI models through the Langfuse AI Gateway (OpenAI-compatible, at <gateway host>/openai/).
+    """OpenAI models through the Langfuse AI Gateway: Chat Completions at <host>/openai/v1/chat/completions.
 
-    LANGFUSE_GATEWAY_HOST (e.g. https://gateway.us.cloud.langfuse.com) and LANGFUSE_GATEWAY_KEY (the gateway
-    key, used in place of a provider key). The real OpenAI key is stored in Langfuse, never on this machine.
-    OPENAI_MODEL picks the model, as for --llm openai.
+    LANGFUSE_GATEWAY_HOST (your region's host, e.g. https://gateway.us.cloud.langfuse.com; a key only works on
+    its own region's host) and LANGFUSE_GATEWAY_KEY (sent as the Bearer token in place of a provider key). The
+    real OpenAI key is stored in Langfuse, in the gateway's OPENAI connection, never on this machine.
+
+    Gateway model IDs are "<connection>:<model>", e.g. "openai-prod:gpt-6.2-sol". LANGFUSE_GATEWAY_MODEL sets
+    one directly. Otherwise OPENAI_MODEL (or the default) is looked up in GET <host>/openai/v1/models on the
+    first call and the matching ID is used; if none matches, the error lists the IDs the gateway offers.
     """
     name = "langfuse-gateway"
     run_name = "call-langfuse-gateway"
     ENV = ("LANGFUSE_GATEWAY_HOST", "LANGFUSE_GATEWAY_KEY")
 
+    def __init__(self, api_key: str, model: str = OpenAIProvider.DEFAULT_MODEL, base_url: Optional[str] = None,
+                 timeout: float = 120.0) -> None:
+        self._key, self._base, self._timeout = api_key, base_url or "", timeout
+        self._resolved = ":" in model           # a full "<connection>:<model>" ID needs no lookup
+        self._lock = threading.Lock()
+        super().__init__(api_key, model, base_url, timeout)
+
     @staticmethod
     def base_url(host: str) -> str:
         host = host.strip().rstrip("/")
-        return host + "/" if host.endswith("/openai") else host + "/openai/"
+        for suffix in ("/openai/v1", "/openai"):
+            if host.endswith(suffix):
+                host = host[: -len(suffix)]
+        return host + "/openai/v1"
 
     @classmethod
     def configured(cls) -> bool:
@@ -201,8 +237,48 @@ class LangfuseGatewayProvider(OpenAIProvider):
     def from_env(cls) -> Optional["LangfuseGatewayProvider"]:
         if not cls.configured():
             return None
-        return cls(os.environ["LANGFUSE_GATEWAY_KEY"], os.environ.get("OPENAI_MODEL") or cls.DEFAULT_MODEL,
-                   cls.base_url(os.environ["LANGFUSE_GATEWAY_HOST"]))
+        model = os.environ.get("LANGFUSE_GATEWAY_MODEL") or os.environ.get("OPENAI_MODEL") or cls.DEFAULT_MODEL
+        return cls(os.environ["LANGFUSE_GATEWAY_KEY"], model, cls.base_url(os.environ["LANGFUSE_GATEWAY_HOST"]))
+
+    def list_models(self) -> list[str]:
+        import httpx
+        url = self._base.rstrip("/") + "/models"
+        try:
+            resp = httpx.get(url, headers={"Authorization": f"Bearer {self._key}"}, timeout=15.0)
+        except httpx.HTTPError as err:
+            raise TransientError(f"{self.name} unreachable: {type(err).__name__} for GET {url}") from None
+        if resp.status_code != 200:
+            body = tracing.mask_text(" ".join(resp.text.split())[:300])
+            hint = " (is the gateway key for this region's host?)" if resp.status_code in (401, 403) else ""
+            raise StageError(f"{self.name} HTTP {resp.status_code} for GET {url}: {body}{hint}")
+        try:
+            data = resp.json().get("data", [])
+            return [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        except (ValueError, AttributeError):
+            raise StageError(f"{self.name}: GET {url} did not return a model list") from None
+
+    def resolve_model(self) -> str:
+        """Turn a plain model name into the gateway's '<connection>:<model>' ID (once)."""
+        with self._lock:
+            if self._resolved:
+                return self.model
+            ids = self.list_models()
+            matches = [i for i in ids if i == self.model or i.split(":", 1)[-1] == self.model]
+            if len(matches) != 1:
+                offered = ", ".join(ids[:25]) or "none (add an OPENAI connection and enable models in Langfuse)"
+                why = "matches several gateway models" if matches else "is not enabled on the gateway"
+                raise StageError(f"{self.name}: model '{self.model}' {why}. Set LANGFUSE_GATEWAY_MODEL to one of: "
+                                 f"{offered}")
+            from langchain_openai import ChatOpenAI
+            self.model = matches[0]
+            self.chat = ChatOpenAI(model=self.model, api_key=self._key, base_url=self._base, timeout=self._timeout,
+                                   max_retries=0).bind(response_format={"type": "json_object"})
+            self._resolved = True
+            return self.model
+
+    def generate(self, role: str, payload: dict, ctx) -> dict:
+        self.resolve_model()
+        return super().generate(role, payload, ctx)
 
 
 class OutageProvider:

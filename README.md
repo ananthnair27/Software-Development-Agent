@@ -289,6 +289,7 @@ snapshots for rollback) and `artifacts/` (spec, design, plan, test reports, `99_
 |---|---|
 | `LANGFUSE_GATEWAY_HOST` | Langfuse AI Gateway host for your region, e.g. `https://gateway.us.cloud.langfuse.com` (`--llm gateway`) |
 | `LANGFUSE_GATEWAY_KEY` | Langfuse AI Gateway key (`--llm gateway`). The OpenAI key itself is stored in Langfuse. |
+| `LANGFUSE_GATEWAY_MODEL` | Optional gateway model ID `<connection>:<model>`; default: `OPENAI_MODEL` matched against the gateway's model list |
 | `OPENAI_API_KEY` | OpenAI API key (`--llm openai`) |
 | `OPENAI_MODEL` | OpenAI model for `--llm openai` and `--llm gateway`, default `gpt-6.2-sol` |
 | `OPENAI_BASE_URL` | Optional proxy or OpenAI-compatible endpoint (default: api.openai.com) |
@@ -426,17 +427,33 @@ Keys are read from the environment only; the UI never asks for or stores one.
 
 ```bash
 export LANGFUSE_GATEWAY_HOST=https://gateway.us.cloud.langfuse.com   # your region's gateway host
-export LANGFUSE_GATEWAY_KEY=...        # the gateway key from Langfuse
-export OPENAI_MODEL=gpt-6.2-sol        # optional; this is the default
+export LANGFUSE_GATEWAY_KEY=...        # AI Gateway -> Gateway keys in Langfuse
+export OPENAI_MODEL=gpt-6.2-sol        # optional; looked up in the gateway's model list
+# or the exact gateway model ID:  export LANGFUSE_GATEWAY_MODEL=openai-prod:gpt-6.2-sol
 python -m asdlc run brownfield --llm gateway
 ```
 
-The [Langfuse AI Gateway](https://langfuse.com/blog/introducing-gateway) is OpenAI-compatible: the orchestrator
-sends the same `ChatOpenAI` JSON-mode requests to `<LANGFUSE_GATEWAY_HOST>/openai/` with the gateway key in
-place of an OpenAI key. **Your OpenAI API key is stored in Langfuse (in the gateway's provider settings), not on
-this machine**, so `.env` holds only the gateway key. The gateway can also record usage and cost per call on
-its side; that is separate from the orchestrator's own tracing below (which uses `LANGFUSE_PUBLIC_KEY` /
-`LANGFUSE_SECRET_KEY`), and both can be on at once. The gateway is in public beta.
+The [Langfuse AI Gateway](https://langfuse.com/docs/gateway/get-started/first-request) is OpenAI-compatible: the
+orchestrator sends the same `ChatOpenAI` JSON-mode requests to `<LANGFUSE_GATEWAY_HOST>/openai/v1/chat/completions`
+with the gateway key as the Bearer token. **Your OpenAI API key is stored in Langfuse, not on this machine**, so
+`.env` holds only the gateway key.
+
+Gateway model IDs look like `<connection>:<model>` (e.g. `openai-prod:gpt-6.2-sol`). Set one with
+`LANGFUSE_GATEWAY_MODEL`, or give a plain name in `OPENAI_MODEL`: on the first call the orchestrator reads
+`GET <host>/openai/v1/models` and uses the matching ID. If nothing matches, the run stops with the list of IDs
+the gateway offers. HTTP errors name the URL that was called, the response body and the `langfuse-request-id`.
+
+Setup in Langfuse: under **AI Gateway -> Connections & Models**, add an `OPENAI` connection with your OpenAI key
+and make sure the model you want is listed under **Models**; under **AI Gateway -> Gateway keys**, create the key.
+A key only works on its own region's host (US: `gateway.us.cloud.langfuse.com`, EU: `gateway.cloud.langfuse.com`).
+Check it with:
+
+```bash
+curl -s "$LANGFUSE_GATEWAY_HOST/openai/v1/models" -H "Authorization: Bearer $LANGFUSE_GATEWAY_KEY"
+```
+
+The gateway can record usage and cost per call on its side; that is separate from the orchestrator's own tracing
+below (`LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`), and both can be on at once. The gateway is in public beta.
 
 **OpenAI directly:**
 
@@ -510,7 +527,7 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 70 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 74 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```

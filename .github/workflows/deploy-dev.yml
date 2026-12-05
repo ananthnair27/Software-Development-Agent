@@ -48,6 +48,7 @@ jobs:
           # ~/asdlc-dev/.env on the Dev machine. Nothing is ever written to the repository.
           LANGFUSE_GATEWAY_KEY: ${{ secrets.LANGFUSE_GATEWAY_KEY }}
           LANGFUSE_GATEWAY_HOST: ${{ vars.LANGFUSE_GATEWAY_HOST }}
+          LANGFUSE_GATEWAY_MODEL: ${{ vars.LANGFUSE_GATEWAY_MODEL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
