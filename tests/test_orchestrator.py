@@ -319,9 +319,10 @@ class EngineTests(unittest.TestCase):
 
 class LlmTests(unittest.TestCase):
     def test_contract_validation(self):
-        with self.assertRaises(StageError):
+        # malformed model output is transient: the model is asked again, then the fallback is used
+        with self.assertRaisesRegex(TransientError, "missing keys"):
             validate_contract("planner", {"no_tasks": []})
-        with self.assertRaises(StageError):
+        with self.assertRaisesRegex(TransientError, "not a JSON object"):
             validate_contract("planner", ["not", "a", "dict"])
 
     def test_circuit_breaker_and_fallback(self):
