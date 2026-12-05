@@ -83,7 +83,7 @@ def execute(run_id: str, opts: dict, interactive: bool = False) -> str:
     try:
         status = engine.run()
     finally:
-        tracing.flush()
+        tracing.shutdown()
     history = update_history(RUNS / "metrics_history.json", run_id, opts["scenario"], status, metrics.summary())
     summary_path = write_summary(ctx, status, engine, RUNS / "metrics_history.json")
     _print_result(run_id, status, engine, ctx, summary_path, history)

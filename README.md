@@ -77,17 +77,35 @@ Langfuse is the observability layer for the LangGraph run. It is off unless both
 ```bash
 export LANGFUSE_PUBLIC_KEY=pk-lf-...
 export LANGFUSE_SECRET_KEY=sk-lf-...
-export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted Langfuse (LANGFUSE_HOST also works)
+export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # your region or self-hosted URL (LANGFUSE_HOST also works)
+export LANGFUSE_TRACING_ENVIRONMENT=development       # optional; staging / production for real runs
 python -m asdlc run brownfield --llm azure
 ```
 
-Each `run`, `resume` or `revise` becomes one trace named `asdlc:<scenario>`, tagged with the scenario and LLM.
-The run id is the Langfuse session id, so a run and its resumes appear together. Inside the trace, every SDLC
-stage is a span (the LangGraph node, recorded by Langfuse's LangChain `CallbackHandler`), and every model call
-is nested under its stage as `llm_call` (role, payload, validated JSON, retries, fallback). With `--llm azure`,
-the `AzureChatOpenAI` call underneath is a generation with prompt, tokens and latency. Use it to debug prompts,
-compare runs and watch latency and cost. The hash-chained `runs/<id>/audit.jsonl` remains the system of record
-for approvals and policy decisions; Langfuse does not replace it.
+Each `run`, `resume` or `revise` is one trace, shaped like this:
+
+```
+run-sdlc-pipeline            agent       input: scenario + requirement + answers; output: status, stages, pending approvals
+  sdlc-graph                 chain       the LangGraph invocation (a second one appears after a runtime re-plan)
+    requirements-agent ...   agent       one per SDLC stage; status, attempts, error and stage output in metadata
+      generate-requirements  chain       one model request; WARNING when it fell back to the offline playbook
+        call-azure-openai    generation  AzureChatOpenAI: messages, model, token usage (so Langfuse computes cost)
+        replay-playbook      generation  offline mode: the reviewed response that was replayed
+        retry-llm-call       event       each transient failure; open-circuit-breaker when the breaker trips
+```
+
+- **Session** = run id, so a run, its resumes and its re-plans group together in the Sessions view.
+- **Tags**: `asdlc`, the scenario, `llm-offline` / `llm-azure`, and `fault-drill` for injected faults.
+  **Version** = the agent version (prompts, playbooks, agent code), so you can compare runs before and after a prompt change.
+- **Levels**: failed stages are ERROR and blocked or awaiting-approval stages are WARNING, so problems are easy to filter.
+- **Scores** on every trace: `run-status` (completed / safe_stopped / failed) and `stage-success-rate`.
+- **Masking**: hard-coded secrets and private keys (the same shapes policy SEC-001/SEC-002 blocks) are redacted
+  from every span before export. The `secret-leak` fault drill shows `[REDACTED]` in Langfuse.
+- **Noise filter**: LangGraph nodes that only passed through (stage already done, safe stop) are not exported.
+- Langfuse never fails a run: if it is unreachable, the run completes and the export errors are only logged.
+
+The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approvals and policy decisions;
+Langfuse does not replace it.
 
 ## Docs
 

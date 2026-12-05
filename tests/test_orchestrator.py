@@ -283,9 +283,9 @@ class EngineTests(unittest.TestCase):
         from asdlc.sdlc import build_graph
         g, optional = build_graph()
         lg = Engine(g, None, optional).compile().get_graph()
-        self.assertEqual(set(lg.nodes) - {"__start__", "__end__"}, set(g.stages))
-        into_release = {e.source for e in lg.edges if e.target == "release_readiness"}
-        self.assertEqual(into_release, {"integration_tests", "security_review", "docs"})
+        self.assertEqual(set(lg.nodes) - {"__start__", "__end__"}, {f"{n}-agent" for n in g.stages})
+        into_release = {e.source for e in lg.edges if e.target == "release_readiness-agent"}
+        self.assertEqual(into_release, {"integration_tests-agent", "security_review-agent", "docs-agent"})
 
     def test_kill_switch(self):
         tmp = Path(tempfile.mkdtemp())

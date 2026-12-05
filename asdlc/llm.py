@@ -40,6 +40,12 @@ SYSTEM_PROMPTS = {
 }
 
 
+def messages(role: str, payload: dict) -> list[dict]:
+    """The chat messages a model sees for one request (also what the offline replay stands in for)."""
+    return [{"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
+            {"role": "user", "content": json.dumps(payload, default=str)[:60000]}]
+
+
 def validate_contract(role: str, data: object) -> dict:
     if not isinstance(data, dict):
         raise StageError(f"{role}: model output is not a JSON object")
@@ -56,7 +62,9 @@ class PlaybookProvider:
         self.playbook = playbook
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
-        return self.playbook.respond(role, payload, ctx)
+        result = self.playbook.respond(role, payload, ctx)
+        tracing.llm_generation("replay-playbook", self.name, messages(role, payload), result)
+        return result
 
 
 class AzureOpenAIProvider:
@@ -86,13 +94,10 @@ class AzureOpenAIProvider:
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
         import openai
-        messages = [
-            ("system", SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."),
-            ("human", json.dumps(payload, default=str)[:60000]),
-        ]
         try:
-            msg = self.chat.invoke(messages, config={"run_name": f"azure:{role}",
-                                                     "metadata": {"role": role, "deployment": self.deployment}})
+            config = {"run_name": "call-azure-openai", "callbacks": tracing.llm_callbacks(),
+                      "metadata": {"role": role, "deployment": self.deployment}}
+            msg = tracing.outside_graph_callbacks(self.chat.invoke, messages(role, payload), config=config)
         except (openai.APITimeoutError, openai.APIConnectionError) as err:
             raise TransientError(f"azure-openai unreachable: {type(err).__name__}") from None
         except openai.APIStatusError as err:
@@ -151,25 +156,32 @@ class ResilientLLM:
                 opened = False
         if opened:
             ctx.audit.record("circuit_opened", stage, provider=self.primary.name, cooldown_s=self.cooldown_s)
+            tracing.event("open-circuit-breaker", "WARNING", provider=self.primary.name, cooldown_s=self.cooldown_s)
 
     def generate(self, role: str, payload: dict, ctx, stage: str = "") -> dict:
-        with tracing.span("llm_call", input={"role": role, "stage": stage, "payload": payload}) as obs:
-            result = self._generate(role, payload, ctx, stage)
-            tracing.set_output(obs, result)
+        with tracing.llm_request(role, stage, payload) as obs:
+            result, provider = self._generate(role, payload, ctx, stage)
+            if obs is not None:
+                fell_back = self.fallback is not None and provider == self.fallback.name
+                obs.update(output=result, metadata={"stage": stage, "provider": provider},
+                           level="WARNING" if fell_back else None,
+                           status_message=f"fell back to {provider}" if fell_back else None)
             return result
 
-    def _generate(self, role: str, payload: dict, ctx, stage: str) -> dict:
+    def _generate(self, role: str, payload: dict, ctx, stage: str) -> tuple[dict, str]:
         last: Optional[Exception] = None
         if not self._circuit_open():
             for attempt in range(self.max_retries + 1):
                 try:
                     result = validate_contract(role, self.primary.generate(role, payload, ctx))
                     self._on_result(True, ctx, stage)
-                    return result
+                    return result, self.primary.name
                 except TransientError as err:
                     last = err
                     ctx.audit.record("llm_retry", stage, provider=self.primary.name, attempt=attempt + 1,
                                      error=str(err))
+                    tracing.event("retry-llm-call", "WARNING", provider=self.primary.name, attempt=attempt + 1,
+                                  error=str(err))
                     if attempt < self.max_retries:
                         ctx.metrics.inc("retries")
                         time.sleep(self.backoff * (2 ** attempt))
@@ -181,4 +193,4 @@ class ResilientLLM:
         ctx.audit.record("llm_fallback", stage, from_provider=self.primary.name, to_provider=self.fallback.name,
                          reason=str(last))
         ctx.metrics.inc("fallbacks")
-        return validate_contract(role, self.fallback.generate(role, payload, ctx))
+        return validate_contract(role, self.fallback.generate(role, payload, ctx)), self.fallback.name

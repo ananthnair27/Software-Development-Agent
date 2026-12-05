@@ -74,8 +74,10 @@ flowchart LR
   `threat_model` (security-sensitive requirement). Insertions are validated (no cycles) and audited. On LangGraph this is a recompile: the current
   super-step finishes, the stage is spliced in, the graph is recompiled and invoked again, and stages that
   already finished are passed through without re-running.
-* **Tracing:** with Langfuse configured, the LangGraph run, each stage node and each model call show up
-  as one nested trace (see README, "Tracing with Langfuse").
+* **Tracing:** with Langfuse configured, each run is one trace: a `run-sdlc-pipeline` agent root, one
+  `<stage>-agent` observation per LangGraph node, and each model call as a generation under its stage, with
+  secrets masked before export (see README, "Tracing with Langfuse"). Node names carry the `-agent` suffix so
+  Langfuse's LangChain handler types them as agents.
 
 ## 3. What happens inside one stage
 

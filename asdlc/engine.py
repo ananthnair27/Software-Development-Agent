@@ -45,6 +45,11 @@ def _merge(left: dict, right: dict) -> dict:
     return {**(left or {}), **(right or {})}
 
 
+def node_id(stage: str) -> str:
+    """LangGraph node name for a stage. The "-agent" suffix makes Langfuse type the node as an agent."""
+    return f"{stage}-agent"
+
+
 class RunState(TypedDict):
     """LangGraph state: stage -> final status for this invocation (parallel writes merge)."""
     stages: Annotated[dict[str, str], _merge]
@@ -144,12 +149,15 @@ class Engine:
         old_handler = None
         if threading.current_thread() is threading.main_thread():
             old_handler = signal.signal(signal.SIGINT, lambda *_: self.safe_stop("operator interrupt (Ctrl-C)"))
-        try:
-            self._loop()
-        finally:
-            if old_handler is not None:
-                signal.signal(signal.SIGINT, old_handler)
-        return self._finish()
+        with tracing.trace_run(self.ctx) as root:
+            try:
+                self._loop()
+            finally:
+                if old_handler is not None:
+                    signal.signal(signal.SIGINT, old_handler)
+            status = self._finish()
+            tracing.finish_run(root, status, self)
+        return status
 
     # ------------------------------------------------------- LangGraph wiring
     def compile(self):
@@ -164,20 +172,20 @@ class Engine:
         """
         sg = StateGraph(RunState)
         for name in self.graph.topo_order():
-            sg.add_node(name, self._node(name))
+            sg.add_node(node_id(name), self._node(name))
         has_children = set()
         for name, stage in self.graph.stages.items():
-            deps = sorted(stage.deps)
-            has_children.update(deps)
+            deps = [node_id(d) for d in sorted(stage.deps)]
+            has_children.update(stage.deps)
             if not deps:
-                sg.add_edge(START, name)
+                sg.add_edge(START, node_id(name))
             elif len(deps) == 1:
-                sg.add_edge(deps[0], name)
+                sg.add_edge(deps[0], node_id(name))
             else:
-                sg.add_edge(deps, name)       # join point: waits for all branches
+                sg.add_edge(deps, node_id(name))       # join point: waits for all branches
         for name in self.graph.stages:
             if name not in has_children:
-                sg.add_edge(name, END)
+                sg.add_edge(node_id(name), END)
         return sg.compile()
 
     def _node(self, name: str):
@@ -186,10 +194,16 @@ class Engine:
                 self.safe_stop("kill switch file present (STOP)")
             stage = self.graph.stages[name]
             with self._lock:
-                if (self._stop.is_set() or self._replan_requested or self.status.get(name) != PENDING_S
-                        or not all(self.status.get(d) in DONE for d in stage.deps)):
-                    return {}
-                self.status[name] = RUNNING
+                skip = ("safe stop" if self._stop.is_set() else "re-plan pending" if self._replan_requested
+                        else f"already {self.status.get(name)}" if self.status.get(name) != PENDING_S
+                        else "upstream not done" if not all(self.status.get(d) in DONE for d in stage.deps)
+                        else None)
+                if skip is None:
+                    self.status[name] = RUNNING
+            if skip is not None:
+                tracing.stage_passed_through(skip)
+                return {}
+            tracing.stage_started(stage)
             try:
                 status = self._execute(stage)
             except Exception as exc:  # engine bug guard
@@ -206,8 +220,9 @@ class Engine:
                 with self._lock:
                     self._replan_requested = True   # finish this super-step, then recompile
             self.save_state(RUNNING)
+            tracing.stage_finished(name, status, self.records.get(name, {}), self.ctx.outputs.get(name))
             return {"stages": {name: status}}
-        run_stage.__name__ = name
+        run_stage.__name__ = node_id(name)
         return run_stage
 
     def _loop(self) -> None:
@@ -215,7 +230,7 @@ class Engine:
         while True:
             self._replan_requested = False
             app = self.compile()
-            config = tracing.run_config(self.ctx, recursion_limit=4 * len(self.graph.stages) + 10,
+            config = tracing.graph_config(self.ctx, recursion_limit=4 * len(self.graph.stages) + 10,
                                         max_concurrency=self.max_workers)
             app.invoke({"stages": {}}, config=config)
             inserted = False
