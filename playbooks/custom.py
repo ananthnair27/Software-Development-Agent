@@ -3,7 +3,7 @@
 There is no reviewed offline response for text nobody has seen before, so this
 "playbook" only carries the requirement and the run-level text for the summary.
 Every model role (requirements, design, planner, implementer, threat_model) is
-answered by the real model (--llm openai or --llm azure). The orchestrator governs that output
+answered by the real model (--llm gateway, openai or azure). The orchestrator governs that output
 exactly like a scenario run: contracts, policy checks, gates, tests, approvals.
 
 If the model is unreachable the run fails safely instead of replaying an
@@ -16,9 +16,10 @@ from asdlc.context import StageError
 
 from .base import COMMON_LIMITATIONS, BasePlaybook
 
-OFFLINE_MESSAGE = ("a free-text requirement needs a real model: run with --llm openai (OPENAI_API_KEY) or --llm azure "
-                   "(AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT). Offline mode can only "
-                   "replay the built-in scenarios (greenfield, brownfield, ambiguous).")
+OFFLINE_MESSAGE = ("a free-text requirement needs a real model: run with --llm gateway (LANGFUSE_GATEWAY_HOST, "
+                   "LANGFUSE_GATEWAY_KEY), --llm openai (OPENAI_API_KEY) or --llm azure (AZURE_OPENAI_ENDPOINT, "
+                   "AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT). Offline mode can only replay the built-in "
+                   "scenarios (greenfield, brownfield, ambiguous).")
 
 
 class Playbook(BasePlaybook):

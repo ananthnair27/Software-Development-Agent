@@ -6,7 +6,7 @@
 #  1. copy the committed tree (git archive, so no stray local files) to ~/asdlc-dev/releases/<id>
 #  2. create or reuse a virtualenv keyed by requirements.txt + Python version
 #  3. smoke test: orchestrator tests, product tests, one greenfield orchestrator run
-#     (offline by default; DEV_LLM=openai or DEV_LLM=azure uses your OpenAI or Azure OpenAI keys)
+#     (offline by default; DEV_LLM=gateway, openai or azure uses a real model)
 #  4. restart the URL shortener from the new release and health-check it
 #  5. on failure, put the previous release back; on success point ~/asdlc-dev/current at it
 set -euo pipefail
@@ -49,8 +49,9 @@ log "URL shortener tests"
 case "$DEV_LLM" in
   offline) NEEDED="" ;;
   openai) NEEDED="OPENAI_API_KEY" ;;
+  gateway) NEEDED="LANGFUSE_GATEWAY_HOST LANGFUSE_GATEWAY_KEY" ;;
   azure) NEEDED="AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_KEY AZURE_OPENAI_DEPLOYMENT" ;;
-  *) die "DEV_LLM must be offline, openai or azure (got '$DEV_LLM')" ;;
+  *) die "DEV_LLM must be offline, gateway, openai or azure (got '$DEV_LLM')" ;;
 esac
 for v in $NEEDED; do
   [ -n "${!v:-}" ] || die "DEV_LLM=$DEV_LLM but $v is not set (dev Environment secret or $DEV_HOME/.env)"

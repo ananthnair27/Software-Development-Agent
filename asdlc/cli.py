@@ -1,8 +1,8 @@
 """Command line interface.
 
   python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
-                                 [--answers FILE] [--fault KIND] [--llm offline|azure|openai]
-  python -m asdlc run --requirement TEXT --llm openai|azure [--workspace DIR] ...   # free-text requirement
+                                 [--answers FILE] [--fault KIND] [--llm offline|gateway|openai|azure]
+  python -m asdlc run --requirement TEXT --llm gateway|openai|azure [--workspace DIR] ...   # free-text requirement
   python -m asdlc ui [--port 8765]                       # local web UI on 127.0.0.1
   python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
   python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
@@ -29,7 +29,8 @@ from .approvals import ApprovalGateway
 from .audit import AuditLog
 from .context import RunContext
 from .engine import Engine
-from .llm import AzureOpenAIProvider, OpenAIProvider, OutageProvider, PlaybookProvider, ResilientLLM
+from .llm import (AzureOpenAIProvider, LangfuseGatewayProvider, OpenAIProvider, OutageProvider, PlaybookProvider,
+                  ResilientLLM)
 from .metrics import Metrics, update_history
 from .policy import Policy
 from .sdlc import build_graph
@@ -41,7 +42,8 @@ SCENARIOS = ["greenfield", "brownfield", "ambiguous"]
 CUSTOM = "custom"                     # free-text requirement (playbooks/custom.py)
 MAX_REQUIREMENT_CHARS = 8000
 # real model providers: --llm value -> (provider class, display name)
-PROVIDERS = {"openai": (OpenAIProvider, "OpenAI"), "azure": (AzureOpenAIProvider, "Azure OpenAI")}
+PROVIDERS = {"gateway": (LangfuseGatewayProvider, "Langfuse Gateway"), "openai": (OpenAIProvider, "OpenAI"),
+             "azure": (AzureOpenAIProvider, "Azure OpenAI")}
 LLM_KINDS = ["offline", *PROVIDERS]
 
 
@@ -65,7 +67,7 @@ def free_text_problem(requirement: str, llm: str, fault: str | None = None) -> s
     if len(requirement) > MAX_REQUIREMENT_CHARS:
         return f"the requirement is longer than {MAX_REQUIREMENT_CHARS} characters"
     if llm not in PROVIDERS:
-        return ("a free-text requirement needs a real model (--llm openai or --llm azure): offline mode only "
+        return ("a free-text requirement needs a real model (--llm gateway, openai or azure): offline mode only "
                 "replays the reviewed responses of the built-in scenarios (greenfield, brownfield, ambiguous)")
     if not provider_configured(llm):
         return missing_env_message(llm)
@@ -172,7 +174,7 @@ def main(argv=None) -> int:
     r.add_argument("scenario", nargs="?", choices=SCENARIOS + [CUSTOM],
                    help="built-in scenario; omit (or 'custom') with --requirement")
     req = r.add_mutually_exclusive_group()
-    req.add_argument("--requirement", help="free-text requirement (needs --llm openai or --llm azure)")
+    req.add_argument("--requirement", help="free-text requirement (needs --llm gateway, openai or azure)")
     req.add_argument("--requirement-file", help="read the free-text requirement from a file (needs a real model)")
     r.add_argument("--workspace", default=str(ROOT / "workspace"))
     r.add_argument("--run-id")

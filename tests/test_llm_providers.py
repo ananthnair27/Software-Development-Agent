@@ -57,6 +57,45 @@ class OpenAIProviderTests(unittest.TestCase):
                 p.generate("planner", {}, None)
 
 
+class LangfuseGatewayProviderTests(unittest.TestCase):
+    ENV = {"LANGFUSE_GATEWAY_HOST": "https://gateway.us.cloud.langfuse.com", "LANGFUSE_GATEWAY_KEY": "gw-test",
+           "OPENAI_MODEL": "", "OPENAI_API_KEY": ""}
+
+    def test_needs_host_and_key(self):
+        with mock.patch.dict(os.environ, {**self.ENV, "LANGFUSE_GATEWAY_KEY": ""}):
+            self.assertIsNone(llm.LangfuseGatewayProvider.from_env())
+        with mock.patch.dict(os.environ, {**self.ENV, "LANGFUSE_GATEWAY_HOST": ""}):
+            self.assertIsNone(llm.LangfuseGatewayProvider.from_env())
+
+    def test_calls_openai_models_at_the_gateway_with_the_gateway_key(self):
+        with mock.patch.dict(os.environ, self.ENV):          # no OpenAI key on this machine
+            p = llm.LangfuseGatewayProvider.from_env()
+        self.assertEqual(p.chat.bound.openai_api_base, "https://gateway.us.cloud.langfuse.com/openai/")
+        self.assertEqual(p.chat.bound.openai_api_key.get_secret_value(), "gw-test")
+        self.assertEqual(p.chat.bound.model_name, llm.OpenAIProvider.DEFAULT_MODEL)
+        self.assertEqual(p.chat.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual((p.name, p.run_name), ("langfuse-gateway", "call-langfuse-gateway"))
+        with mock.patch.dict(os.environ, {**self.ENV, "OPENAI_MODEL": "gpt-6-luna"}):
+            self.assertEqual(llm.LangfuseGatewayProvider.from_env().chat.bound.model_name, "gpt-6-luna")
+
+    def test_base_url_forms(self):
+        for host in ("https://gateway.cloud.langfuse.com", "https://gateway.cloud.langfuse.com/",
+                     "https://gateway.cloud.langfuse.com/openai", "https://gateway.cloud.langfuse.com/openai/"):
+            self.assertEqual(llm.LangfuseGatewayProvider.base_url(host), "https://gateway.cloud.langfuse.com/openai/")
+
+    def test_errors_and_usage_like_openai(self):
+        p = llm.LangfuseGatewayProvider("gw-test", base_url="https://gw.example/openai/")
+        msg = AIMessage(content='{"tasks": []}', usage_metadata={"input_tokens": 10, "output_tokens": 5,
+                                                                   "total_tokens": 15})
+        with mock.patch("asdlc.llm.tracing.outside_graph_callbacks", return_value=msg) as call:
+            self.assertEqual(p.generate("planner", {}, None), {"tasks": []})
+        self.assertEqual(call.call_args.kwargs["config"]["run_name"], "call-langfuse-gateway")
+        self.assertEqual(p.last_usage["total_tokens"], 15)
+        with mock.patch("asdlc.llm.tracing.outside_graph_callbacks", side_effect=status_error(429)):
+            with self.assertRaisesRegex(TransientError, "langfuse-gateway HTTP 429"):
+                p.generate("planner", {}, None)
+
+
 class AzureProviderTests(unittest.TestCase):
     def test_still_configured_from_env(self):
         env = {"AZURE_OPENAI_ENDPOINT": "https://r.openai.azure.com", "AZURE_OPENAI_API_KEY": "k",

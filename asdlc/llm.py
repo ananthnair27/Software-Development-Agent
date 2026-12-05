@@ -4,6 +4,7 @@
                       scenario playbook. Default: demos and CI never flake.
 * AzureOpenAIProvider - real model via LangChain AzureChatOpenAI (JSON mode).
 * OpenAIProvider    - real model via the OpenAI API directly (LangChain ChatOpenAI, JSON mode).
+* LangfuseGatewayProvider - OpenAI models through the Langfuse AI Gateway (the OpenAI key lives in Langfuse).
 * ResilientLLM      - bounded retries with backoff, then fallback provider.
 
 Every response is validated against a per-role contract before any agent uses
@@ -174,6 +175,34 @@ class OpenAIProvider(_ChatJSONProvider):
             return None
         return cls(os.environ["OPENAI_API_KEY"], os.environ.get("OPENAI_MODEL") or cls.DEFAULT_MODEL,
                    os.environ.get("OPENAI_BASE_URL") or None)
+
+
+class LangfuseGatewayProvider(OpenAIProvider):
+    """OpenAI models through the Langfuse AI Gateway (OpenAI-compatible, at <gateway host>/openai/).
+
+    LANGFUSE_GATEWAY_HOST (e.g. https://gateway.us.cloud.langfuse.com) and LANGFUSE_GATEWAY_KEY (the gateway
+    key, used in place of a provider key). The real OpenAI key is stored in Langfuse, never on this machine.
+    OPENAI_MODEL picks the model, as for --llm openai.
+    """
+    name = "langfuse-gateway"
+    run_name = "call-langfuse-gateway"
+    ENV = ("LANGFUSE_GATEWAY_HOST", "LANGFUSE_GATEWAY_KEY")
+
+    @staticmethod
+    def base_url(host: str) -> str:
+        host = host.strip().rstrip("/")
+        return host + "/" if host.endswith("/openai") else host + "/openai/"
+
+    @classmethod
+    def configured(cls) -> bool:
+        return all(os.environ.get(v) for v in cls.ENV)
+
+    @classmethod
+    def from_env(cls) -> Optional["LangfuseGatewayProvider"]:
+        if not cls.configured():
+            return None
+        return cls(os.environ["LANGFUSE_GATEWAY_KEY"], os.environ.get("OPENAI_MODEL") or cls.DEFAULT_MODEL,
+                   cls.base_url(os.environ["LANGFUSE_GATEWAY_HOST"]))
 
 
 class OutageProvider:
