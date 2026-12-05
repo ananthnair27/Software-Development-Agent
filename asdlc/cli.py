@@ -2,6 +2,8 @@
 
   python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
                                  [--answers FILE] [--fault KIND] [--llm offline|azure]
+  python -m asdlc run --requirement TEXT --llm azure [--workspace DIR] ...   # free-text requirement
+  python -m asdlc ui [--port 8765]                       # local web UI on 127.0.0.1
   python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
   python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
   python -m asdlc stop    <run_id>                       # kill switch: safe stop at next boundary
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -35,14 +38,41 @@ from .sdlc import build_graph
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
 FAULTS = ["flaky-tests", "llm-outage", "bad-patch", "secret-leak"]
+SCENARIOS = ["greenfield", "brownfield", "ambiguous"]
+CUSTOM = "custom"                     # free-text requirement (playbooks/custom.py)
+MAX_REQUIREMENT_CHARS = 8000
+AZURE_VARS = ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT")
 
 
-def load_playbook(name: str):
+def azure_configured() -> bool:
+    return all(os.environ.get(v) for v in AZURE_VARS)
+
+
+def free_text_problem(requirement: str, llm: str, fault: str | None = None) -> str | None:
+    """Why a free-text run cannot start, or None. Shared by the CLI and the web UI."""
+    if not requirement.strip():
+        return "the requirement is empty"
+    if len(requirement) > MAX_REQUIREMENT_CHARS:
+        return f"the requirement is longer than {MAX_REQUIREMENT_CHARS} characters"
+    if llm != "azure":
+        return ("a free-text requirement needs --llm azure: offline mode only replays the reviewed responses "
+                "of the built-in scenarios (greenfield, brownfield, ambiguous)")
+    if not azure_configured():
+        return "--llm azure needs " + ", ".join(AZURE_VARS) + " in the environment"
+    if fault:
+        return "fault drills are only available for the built-in scenarios"
+    return None
+
+
+def load_playbook(name: str, opts: dict | None = None):
     sys.path.insert(0, str(ROOT))
-    return importlib.import_module(f"playbooks.{name}").Playbook()
+    module = importlib.import_module(f"playbooks.{name}")
+    if name == CUSTOM:
+        return module.Playbook((opts or {}).get("requirement", ""))
+    return module.Playbook()
 
 
-def build_llm(kind: str, playbook, fault: str | None):
+def build_llm(kind: str, playbook, fault: str | None, free_text: bool = False):
     offline = PlaybookProvider(playbook)
     if fault == "llm-outage":
         return ResilientLLM(OutageProvider(), fallback=offline, max_retries=2)
@@ -51,8 +81,18 @@ def build_llm(kind: str, playbook, fault: str | None):
         if azure is None:
             raise SystemExit("--llm azure needs AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_DEPLOYMENT "
                              "(and: pip install -r requirements.txt)")
-        return ResilientLLM(azure, fallback=offline, max_retries=2)
+        # a free-text requirement has no reviewed offline answer to fall back to: fail safely instead
+        return ResilientLLM(azure, fallback=None if free_text else offline, max_retries=2)
     return ResilientLLM(offline, fallback=None, max_retries=0)
+
+
+def record_decision(run_id: str, checkpoint: str, approve: bool, by: str, note: str = "") -> tuple[dict, str]:
+    """Record a human decision on a pending checkpoint (CLI `approve` and the web UI). KeyError if not pending."""
+    run_dir = RUNS / run_id
+    state = json.loads((run_dir / "state.json").read_text())
+    entry = ApprovalGateway(run_dir).decide_pending(checkpoint, "approved" if approve else "denied", by, note)
+    AuditLog(run_dir / "audit.jsonl", run_id).record("approval_recorded", actor=by, checkpoint=checkpoint, **entry)
+    return entry, state["status"]
 
 
 def _agent_version(opts: dict) -> str:
@@ -68,14 +108,15 @@ def _agent_version(opts: dict) -> str:
 def execute(run_id: str, opts: dict, interactive: bool = False) -> str:
     run_dir = RUNS / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    playbook = load_playbook(opts["scenario"])
+    playbook = load_playbook(opts["scenario"], opts)
     policy = Policy.load(ROOT / "policy" / "policy.json")
     approvals = ApprovalGateway(run_dir, "interactive" if interactive else "file",
                                 Path(opts["approvals"]) if opts.get("approvals") else None)
     audit = AuditLog(run_dir / "audit.jsonl", run_id)
     metrics = Metrics()
     ctx = RunContext(run_id, opts["scenario"], run_dir, Path(opts["workspace"]), policy=policy, approvals=approvals,
-                     audit=audit, metrics=metrics, llm=build_llm(opts.get("llm", "offline"), playbook, opts.get("fault")),
+                     audit=audit, metrics=metrics, llm=build_llm(opts.get("llm", "offline"), playbook, opts.get("fault"),
+                                                                  free_text=opts["scenario"] == CUSTOM),
                      playbook=playbook, options=opts)
     ctx.agent_version = _agent_version(opts)
     graph, optional = build_graph()
@@ -108,6 +149,9 @@ def _print_result(run_id, status, engine, ctx, summary_path, history) -> None:
           f"retries={m['retries']} fallbacks={m['fallbacks']} rollbacks={m['rollbacks']} "
           f"policy_blocks={m['policy_blocks']} replans={m['replans']} reused={m['reused_stages']} mttr={m['mttr_seconds']}")
     print(f"  tracing: {tracing.describe()}")
+    urls = tracing.trace_urls(ctx.run_dir)
+    if urls:
+        print(f"  trace:   {urls[-1]}")
     print(f"  history: {history}")
     print(f"  summary: {ctx.run_dir / summary_path}\n")
 
@@ -116,7 +160,11 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="asdlc", description="Agentic SDLC orchestrator")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("scenario", choices=["greenfield", "brownfield", "ambiguous"])
+    r.add_argument("scenario", nargs="?", choices=SCENARIOS + [CUSTOM],
+                   help="built-in scenario; omit (or 'custom') with --requirement")
+    req = r.add_mutually_exclusive_group()
+    req.add_argument("--requirement", help="free-text requirement (needs --llm azure)")
+    req.add_argument("--requirement-file", help="read the free-text requirement from a file (needs --llm azure)")
     r.add_argument("--workspace", default=str(ROOT / "workspace"))
     r.add_argument("--run-id")
     r.add_argument("--approvals", help="pre-approval JSON (unattended demo/CI)")
@@ -141,13 +189,34 @@ def main(argv=None) -> int:
         sub.add_parser(name).add_argument("run_id")
     sub.add_parser("metrics")
     sub.add_parser("graph")
+    u = sub.add_parser("ui", help="local web UI on 127.0.0.1")
+    u.add_argument("--port", type=int, default=8765)
+    u.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
     args = p.parse_args(argv)
 
+    if args.cmd == "ui":
+        from .web import serve
+        serve(args.port, open_browser=not args.no_browser)
+        return 0
     if args.cmd == "run":
+        requirement = args.requirement
+        if args.requirement_file:
+            requirement = Path(args.requirement_file).read_text()
+        if requirement is not None or args.scenario == CUSTOM:
+            if args.scenario not in (None, CUSTOM):
+                p.error("use either a built-in scenario or --requirement, not both")
+            problem = free_text_problem(requirement or "", args.llm, args.fault)
+            if problem:
+                p.error(problem)
+            args.scenario = CUSTOM
+        elif args.scenario is None:
+            p.error("give a scenario (greenfield, brownfield, ambiguous) or --requirement TEXT")
         run_id = args.run_id or f"{args.scenario}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         opts = {"scenario": args.scenario, "workspace": str(Path(args.workspace).resolve()), "llm": args.llm,
                 "approvals": args.approvals, "fault": args.fault,
                 "answers": json.loads(Path(args.answers).read_text()) if args.answers else {}}
+        if args.scenario == CUSTOM:
+            opts["requirement"] = requirement.strip()
         if (RUNS / run_id / "state.json").exists():
             raise SystemExit(f"run {run_id} exists; use resume")
         RUNS.mkdir(exist_ok=True)
@@ -166,16 +235,11 @@ def main(argv=None) -> int:
         status = execute(args.run_id, opts, args.interactive)
         return 0 if status == "completed" else 2
     if args.cmd == "approve":
-        run_dir = RUNS / args.run_id
-        gw = ApprovalGateway(run_dir)
-        state = json.loads((run_dir / "state.json").read_text())
         try:
-            entry = gw.decide_pending(args.checkpoint, "denied" if args.deny else "approved", args.by, args.note)
+            entry, status = record_decision(args.run_id, args.checkpoint, not args.deny, args.by, args.note)
         except KeyError as err:
             raise SystemExit(str(err)) from None
-        AuditLog(run_dir / "audit.jsonl", args.run_id).record("approval_recorded", actor=args.by,
-                                                             checkpoint=args.checkpoint, **entry)
-        print(f"{args.checkpoint}: {entry['decision']} by {args.by} (run status was {state['status']})")
+        print(f"{args.checkpoint}: {entry['decision']} by {args.by} (run status was {status})")
         return 0
     if args.cmd == "stop":
         (RUNS / args.run_id / "STOP").write_text("stop requested\n")

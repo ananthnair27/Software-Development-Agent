@@ -7,3 +7,4 @@ workspace_faults/
 .env
 .env.*
 !.env.example
+ui_workspaces/

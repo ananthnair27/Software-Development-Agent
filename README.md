@@ -12,12 +12,15 @@ protection). The interesting part is the **orchestrator** in `asdlc/`, which run
 retries, rollback and a tamper-evident audit log.
 
 - Runs fully **offline** by default (deterministic, reviewed "playbook" responses, no API keys).
-- Can use a real model through **Azure OpenAI** (`--llm azure`).
+- Can use a real model through **Azure OpenAI** (`--llm azure`), including for **requirements you type
+  yourself** (`--requirement "..."`).
+- A simple local **web UI** (`python -m asdlc ui`): type a requirement, watch the stages, approve or deny
+  checkpoints, read the artifacts.
 - Optional tracing with **Langfuse**.
 - **CI** on GitHub Actions and a **Deploy to Dev** pipeline that targets the owner's own Mac.
 
 Contents: [Quick start](#quick-start) · [How it works](#how-it-works) · [Repository map](#repository-map) ·
-[Setup and configuration](#setup-and-configuration) · [Running](#running-the-orchestrator) ·
+[Setup and configuration](#setup-and-configuration) · [Running](#running-the-orchestrator) · [Web UI](#web-ui) ·
 [Scenarios and fault drills](#scenarios-and-fault-drills) · [Azure OpenAI](#using-a-real-model-azure-openai) ·
 [Langfuse](#tracing-with-langfuse-optional) · [Tests](#tests) · [CI/CD](#cicd-and-the-dev-environment) ·
 [Further reading](#further-reading)
@@ -35,6 +38,7 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -r requirements.txt                     # langgraph, langchain-openai, langfuse
 
 python demo.py                                      # 3 scenarios + approvals + re-plan + 4 fault drills (~30 s)
+python -m asdlc ui                                  # web UI on http://127.0.0.1:8765
 cd workspace && python -m shortener.server          # run the generated URL shortener on 127.0.0.1:8080
 ```
 
@@ -141,7 +145,7 @@ codebase_analysis ---------------------/                                        
 | `demo.py` | Runs the whole story end to end: 3 scenarios, human approvals, a re-plan, 4 fault drills, audit verification and metrics. `--quick` runs only the scenarios. |
 | `requirements.txt` | Runtime dependencies: `langgraph`, `langchain-openai`, `langfuse`. |
 | `.env.example` | Template for Azure OpenAI and Langfuse variables. Copy to `.env` (gitignored). |
-| `.gitignore` | Ignores `runs/`, `workspace_faults/`, SQLite files, `.env` and `.env.*` (except the example). |
+| `.gitignore` | Ignores `runs/`, `workspace_faults/`, `ui_workspaces/`, SQLite files, `.env` and `.env.*` (except the example). |
 | `.gitleaks.toml` | Secret-scan config for CI; allowlists only the two deliberately fake keys used by tests and the `secret-leak` drill. |
 | `ruff.toml` | Lint config for CI, limited to real-bug rules (syntax errors, undefined names, unused imports). |
 
@@ -150,7 +154,8 @@ codebase_analysis ---------------------/                                        
 | File | Purpose |
 |---|---|
 | `__init__.py`, `__main__.py` | Package metadata (`__version__`); makes `python -m asdlc` call the CLI. |
-| `cli.py` | Command line interface: `run`, `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid). Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
+| `cli.py` | Command line interface: `run` (a scenario or `--requirement`), `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid), `ui`. Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
+| `web/` | Local web UI (`python -m asdlc ui`): `server.py` (standard-library HTTP server and JSON API on 127.0.0.1) and `static/` (one HTML page, CSS, plain JS). |
 | `engine.py` | The stateful engine, compiled to a LangGraph `StateGraph`: schedules stages from the dependency graph, runs independent ones in parallel, enforces entry/exit gates, retries, fallback, rollback, safe stop, resume and runtime stage insertion. Persists state to `runs/<id>/state.json`. |
 | `graph.py` | Data model for the stage graph (`Stage`, `Gate`, `Graph`) with validation and cycle checks, plus `task_dag` for turning plan tasks into parallel waves (adds edges when two tasks touch the same file). |
 | `sdlc.py` | Builds the standard SDLC graph above, and the optional `change_review` / `threat_model` stages. |
@@ -186,6 +191,7 @@ must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how
 | `greenfield.py` | Scenario 1: build the URL shortener from an empty workspace. |
 | `brownfield.py` | Scenario 2: add link expiry, fix the duplicate-alias 500 error, refactor the repository layer. |
 | `ambiguous.py` | Scenario 3: "Make the short links safer and faster." Assumptions, defaults, and revised answers. |
+| `custom.py` | Free-text requirements (`--requirement`). Has no offline answers: every role goes to Azure OpenAI, with no playbook fallback. |
 | `greenfield_files/` | Source templates the greenfield playbook writes: the v1.0 `shortener/` package, its tests and `openapi.yaml`. |
 
 ### `policy/` - guardrails as data
@@ -208,6 +214,8 @@ must return, so swapping in Azure OpenAI changes *who writes* the JSON, not *how
 |---|---|
 | `test_orchestrator.py` | Unit tests for the graph, audit chain, policy engine, workspace edits, engine (retries, rollback, approvals) and LLM resilience. |
 | `test_e2e.py` | Runs the real SDLC graph through the CLI in a temporary workspace. |
+| `test_free_text.py` | `--requirement`: refused offline or without Azure settings; a full governed run with a fake model; a model outage fails safely. |
+| `test_web_ui.py` | The web UI's API and local-only guards, and a real greenfield run started and approved through it. |
 
 ### `workspace/` - the URL shortener (agent output)
 
@@ -303,6 +311,8 @@ python -m asdlc status <run>                   # stage-by-stage status of a run
 python -m asdlc verify-audit <run>             # check the hash chain
 python -m asdlc metrics                        # reliability metrics across runs
 python -m asdlc graph                          # print the compiled graph as Mermaid
+python -m asdlc run --requirement TEXT --llm azure [--workspace DIR]   # free-text requirement
+python -m asdlc ui [--port 8765] [--no-browser]                       # local web UI
 ```
 
 A typical human-in-the-loop run:
@@ -318,6 +328,54 @@ cat runs/bf-1/artifacts/99_engineering_summary.md
 
 Exit codes for `run`, `resume` and `revise`: `0` completed, `2` anything else (safe-stopped for an approval,
 blocked by policy, or failed). Check `python -m asdlc status <run>` for the reason.
+
+### Your own requirement (needs Azure OpenAI)
+
+```bash
+python -m asdlc run --llm azure --workspace /tmp/my-shortener \
+    --requirement "Add GET /api/v1/links that lists the 20 most recent links, newest first."
+# or: --requirement-file my-requirement.txt
+```
+
+Offline mode cannot do this: it only replays the reviewed answers of the three built-in scenarios, so the CLI
+refuses a typed requirement without `--llm azure` and the `AZURE_OPENAI_*` variables. The model's output goes
+through the same contracts, policy checks, gates, tests and approvals as any scenario. There is no offline
+fallback for typed requirements: if Azure is unreachable the run stops safely instead of replaying an
+unrelated scenario. The agents still assume the URL shortener's layout (`tests/unit`, `tests/integration`,
+`openapi.yaml`, the policy in `policy/`), so start from a copy of `workspace/` (as above, `cp -r workspace
+/tmp/my-shortener`) or from a greenfield run's output.
+
+---
+
+## Web UI
+
+```bash
+set -a; source .env; set +a      # optional: Azure OpenAI and Langfuse keys, from the environment only
+python -m asdlc ui               # opens http://127.0.0.1:8765 (--port to change, --no-browser to skip)
+```
+
+- **Type a requirement** (needs Azure OpenAI) or pick a **built-in scenario** (works offline).
+- **Model:** offline playbook or Azure OpenAI. The header shows whether Azure and Langfuse are configured.
+- **Workspace:** a fresh copy of the URL shortener in `workspace/` (the default; the original is never
+  touched), a new empty folder (greenfield), or the workspace of an earlier run, so scenarios can build on
+  each other (greenfield, then brownfield, then ambiguous). New folders go under `ui_workspaces/` (gitignored).
+- **Live progress:** every stage with its status, refreshed while the run works. **Stop safely** sets the kill
+  switch; **Resume** continues a failed or interrupted run.
+- **Approvals:** when a run waits at a checkpoint (`requirements-assumptions`, `high-risk-change`,
+  `release`), the page shows the evidence with **Approve** and **Deny**. Your name is recorded in the audit
+  log, and the run continues right away.
+- **Artifacts:** spec, design, plan, test logs, security report and the engineering summary, plus the
+  console output.
+- **Langfuse:** with tracing on, each run shows a link to its trace (one per run, resume or revise).
+
+How it works: the UI runs the normal CLI (`python -m asdlc run|resume`) as a child process and reads the same
+`runs/<id>/` files, so runs started in the UI can be inspected or continued from the CLI and the other way
+round. One run works at a time. The UI adds no dependencies (Python standard library only).
+
+Local only: the server listens on `127.0.0.1` and nothing else, answers only requests whose `Host` is
+`127.0.0.1` or `localhost` (blocks DNS rebinding), accepts only JSON POSTs from its own origin (blocks
+cross-site posts), and shows model output as plain text. It has no login, so do not expose it on a network.
+Keys are read from the environment only; the UI never asks for or stores one.
 
 ---
 
@@ -387,6 +445,7 @@ run-sdlc-pipeline            agent       input: scenario + requirement + answers
 - **Masking**: secrets and private keys (the shapes policy SEC-001/SEC-002 blocks) are redacted before export.
 - **Noise filter**: LangGraph nodes that only passed through are not exported.
 - Langfuse never fails a run: if it is unreachable, export errors are only logged.
+- Each trace's URL is printed at the end of the run, saved in `runs/<id>/trace_urls.json`, and linked in the web UI.
 
 The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approvals and policy decisions.
 
@@ -395,7 +454,7 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator: 33 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 48 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```
