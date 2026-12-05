@@ -6,7 +6,6 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from dataclasses import replace
 
 from shortener.config import Settings
 from shortener.server import create_server

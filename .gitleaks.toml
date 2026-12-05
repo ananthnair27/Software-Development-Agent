@@ -1,0 +1,14 @@
+# gitleaks config used by CI (default rules + a narrow allowlist).
+# The two values below are FAKE keys on purpose: they are fixtures that prove the policy engine
+# blocks secrets (tests/test_orchestrator.py and the "secret-leak" fault drill in playbooks/base.py).
+# Allow only these exact strings, never whole files, so a real key in the same file is still caught.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Intentional fake secrets used by tests and fault drills"
+regexTarget = "match"
+regexes = [
+  '''sk_live_1234567890abcdef''',
+  '''sk_live_51HxQe2abcdef1234567890''',
+]

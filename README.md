@@ -54,6 +54,15 @@ python -m asdlc status | verify-audit <run>
 python -m asdlc metrics | graph
 ```
 
+## CI/CD and the Dev environment
+
+GitHub Actions runs **CI** (lint, Bandit, tests on Linux and macOS, offline demo, gitleaks, pip-audit) on every
+pull request and push. After CI passes on `main`, **Deploy to Dev** runs on a self-hosted runner on the
+owner's own Mac, which is the Dev environment: it installs the release under `~/asdlc-dev`, smoke-tests it and
+restarts the URL shortener on `127.0.0.1:8080`, rolling back if the health check fails.
+Because this repo is public, the self-hosted runner never runs on pull requests.
+Setup and operations: [`docs/dev-environment.md`](docs/dev-environment.md).
+
 ## Using a real model (Azure OpenAI)
 
 ```bash

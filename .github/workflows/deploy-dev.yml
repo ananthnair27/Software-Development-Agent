@@ -1,0 +1,61 @@
+# Deploy to the Dev environment, which is Ananth's own computer (a self-hosted runner).
+#
+# SECURITY: this repository is public. A self-hosted runner executes whatever code the workflow
+# checks out, on a real machine. So this workflow NEVER runs on pull_request / pull_request_target.
+# It runs only:
+#   1. after the CI workflow succeeds for a push to main of THIS repository (not a fork), or
+#   2. when someone with write access starts it by hand (workflow_dispatch).
+# See docs/dev-environment.md for the full set of safeguards and the runner setup steps.
+name: Deploy to Dev (local machine)
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: [self-hosted, asdlc-dev]
+    timeout-minutes: 20
+    environment:
+      name: dev
+      url: http://127.0.0.1:8080/healthz
+    steps:
+      - name: Check out the commit CI tested
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Deploy (release dir, venv, smoke tests, restart shortener, health check, rollback)
+        run: bash scripts/dev/deploy.sh
+        env:
+          # Optional. Values set as "dev" Environment secrets win; anything left empty falls back to
+          # ~/asdlc-dev/.env on the Dev machine. Nothing is ever written to the repository.
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
+          DEV_LLM: ${{ vars.DEV_LLM }}               # offline (default) or azure
+          SHORTENER_PORT: ${{ vars.SHORTENER_PORT }} # default 8080
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Show Dev status
+        if: always()
+        run: bash scripts/dev/shortener.sh status
