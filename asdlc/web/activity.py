@@ -19,6 +19,7 @@ CATEGORY = {
     "stage_invalidated": "stage", "stage_attempt_failed": "stage", "stage_retry": "stage", "stage_fallback": "stage",
     "rollback_requested": "stage", "rollback": "stage", "rollback_skipped": "stage", "task_completed": "stage",
     "wave_started": "stage", "snapshot": "stage", "workspace_reset": "stage",
+    "self_check": "gate", "repair_applied": "model",
     "llm_call": "model", "llm_retry": "model", "llm_fallback": "model", "circuit_opened": "model",
     "policy_passed": "policy", "policy_warning": "policy", "policy_block": "policy",
     "gate": "gate",
@@ -80,6 +81,18 @@ def _summary(t: str, d: dict) -> tuple[str, str]:
     if t == "task_completed":
         files = d.get("files") or []
         return "ok", f"Task {d.get('task')} applied to {len(files)} file(s): {', '.join(files)}"
+    if t == "self_check":
+        done = int(d.get("round", 1)) - 1
+        if d.get("passed"):
+            return "ok", f"Self-check passed after {done} repair round(s)"
+        head = "Self-check failed" if done == 0 else f"Self-check still failing after {done} repair round(s)"
+        return "warn", f"{head}: {d.get('problems', '')}"
+    if t == "repair_applied":
+        files = d.get("files") or []
+        if not files:
+            return "warn", f"Repair round {d.get('round')}: no fix applied" + (f" ({d['note']})" if d.get("note") else "")
+        return "info", f"Repair round {d.get('round')}: model fixed {len(files)} file(s): {', '.join(files)}" + \
+            (f" · {d['note']}" if d.get("note") else "")
     if t == "llm_call":
         model = d.get("model") or d.get("provider", "?")
         text = f"Model call ({d.get('role')}) · {d.get('provider')}"

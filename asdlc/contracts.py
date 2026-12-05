@@ -47,6 +47,11 @@ SHAPES: dict[str, dict] = {
         "edits": [{"path": "relative/path.py", "op": "create|replace|append", "find": "exact text (replace only)",
                    "content": "..."}],
     },
+    "repair": {
+        "explanation": "what was wrong and what the edits change",
+        "edits": [{"path": "relative/path.py", "op": "create|replace|append", "find": "exact text (replace only)",
+                   "content": "..."}],
+    },
     "threat_model": {
         "threats": [{"threat": "...", "stride": "S|T|R|I|D|E", "severity": "low|medium|high",
                      "mitigation": "...", "task": "T1"}],
@@ -262,7 +267,7 @@ def _threat_model(d: dict) -> dict:
 
 NORMALIZERS: dict[str, Callable[[dict], dict]] = {
     "requirements": _requirements, "design": _design, "planner": _planner, "implementer": _implementer,
-    "threat_model": _threat_model,
+    "repair": _implementer, "threat_model": _threat_model,
 }
 
 
