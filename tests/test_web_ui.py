@@ -16,7 +16,7 @@ from asdlc.web.server import RunManager, make_server
 
 ROOT = Path(__file__).resolve().parent.parent
 FAKE_ENV = {"AZURE_OPENAI_ENDPOINT": "https://fake.example", "AZURE_OPENAI_API_KEY": "fake",
-            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment"}
+            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment", "OPENAI_API_KEY": "fake"}
 
 
 class WebUITests(unittest.TestCase):
@@ -74,14 +74,20 @@ class WebUITests(unittest.TestCase):
             self.assertEqual(self.request("GET", asset)[0], 200)
         self.assertEqual(self.request("GET", "/../README.md")[0], 404)
 
-    def test_config_reports_azure_state(self):
+    def test_config_reports_model_providers(self):
         with mock.patch.dict(os.environ, {k: "" for k in FAKE_ENV}):
             _, cfg, _ = self.request("GET", "/api/config")
-        self.assertFalse(cfg["azure_configured"])
+        self.assertEqual([p["id"] for p in cfg["providers"]], ["openai", "azure"])
+        self.assertFalse(any(p["configured"] for p in cfg["providers"]))
+        self.assertNotIn("fake", json.dumps(cfg))                          # never echoes a key
         self.assertEqual([s["id"] for s in cfg["scenarios"]], cli.SCENARIOS)
         self.assertTrue(all(s["requirement"] for s in cfg["scenarios"]))
         with mock.patch.dict(os.environ, FAKE_ENV):
-            self.assertTrue(self.request("GET", "/api/config")[1]["azure_configured"])
+            providers = self.request("GET", "/api/config")[1]["providers"]
+        self.assertTrue(all(p["configured"] for p in providers))
+        with mock.patch.dict(os.environ, {**{k: "" for k in FAKE_ENV}, "OPENAI_API_KEY": "sk-x"}):
+            providers = self.request("GET", "/api/config")[1]["providers"]
+        self.assertEqual({p["id"]: p["configured"] for p in providers}, {"openai": True, "azure": False})
 
     # ------------------------------------------------------------------ local-only guards
     def test_rejects_foreign_host_origin_and_non_json(self):
@@ -99,11 +105,15 @@ class WebUITests(unittest.TestCase):
         with mock.patch.dict(os.environ, {k: "" for k in FAKE_ENV}):
             status, err, _ = self.request("POST", "/api/runs", {"requirement": "add a list endpoint", "llm": "offline"})
             self.assertEqual(status, 400)
-            self.assertIn("needs --llm azure", err["error"])
+            self.assertIn("needs a real model", err["error"])
+            status, err, _ = self.request("POST", "/api/runs", {"requirement": "add a list endpoint", "llm": "openai"})
+            self.assertEqual(status, 400)
+            self.assertIn("OPENAI_API_KEY", err["error"])
             status, err, _ = self.request("POST", "/api/runs", {"requirement": "add a list endpoint", "llm": "azure"})
             self.assertEqual(status, 400)
             self.assertIn("AZURE_OPENAI_ENDPOINT", err["error"])
         self.assertEqual(self.request("POST", "/api/runs", {"scenario": "nope"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/runs", {"scenario": "greenfield", "llm": "gpt"})[0], 400)
         self.assertEqual(self.request("POST", "/api/runs", {"scenario": "greenfield", "workspace": "/etc"})[0], 400)
         self.assertEqual(self.request("GET", "/api/runs/..%2F..%2Fetc")[0], 400)
         self.assertEqual(self.request("GET", "/api/runs/does-not-exist")[0], 404)
@@ -111,14 +121,14 @@ class WebUITests(unittest.TestCase):
     def test_free_text_run_is_started_with_a_requirement_file(self):
         with mock.patch.dict(os.environ, FAKE_ENV), mock.patch.object(self.manager, "_spawn") as spawn:
             status, body, _ = self.request("POST", "/api/runs", {"requirement": "List the 20 newest links.",
-                                                                 "llm": "azure", "workspace": "shortener"})
+                                                                 "llm": "openai", "workspace": "shortener"})
         self.assertEqual(status, 201, body)
         rid = body["run_id"]
         self.started.append(rid)
         args = spawn.call_args.args[1]
         self.assertEqual(args[:2], ["run", "--requirement-file"])
         self.assertEqual(Path(args[2]).read_text().strip(), "List the 20 newest links.")
-        self.assertIn("azure", args)
+        self.assertEqual(args[args.index("--llm") + 1], "openai")
         ws = Path(args[args.index("--workspace") + 1])
         self.assertTrue((ws / "shortener" / "service.py").exists())     # a copy, not the repo's workspace/
         self.assertNotEqual(ws.resolve(), (ROOT / "workspace").resolve())

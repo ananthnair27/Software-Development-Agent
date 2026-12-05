@@ -1,4 +1,4 @@
-"""Free-text requirements (CLI --requirement): validation, and a full governed run with a fake Azure model."""
+"""Free-text requirements (CLI --requirement): validation, and full governed runs with a fake OpenAI / Azure model."""
 
 import io
 import json
@@ -16,7 +16,8 @@ from asdlc.context import TransientError
 
 ROOT = Path(__file__).resolve().parent.parent
 FAKE_ENV = {"AZURE_OPENAI_ENDPOINT": "https://fake.example", "AZURE_OPENAI_API_KEY": "fake",
-            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment"}
+            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment", "OPENAI_API_KEY": "fake"}
+NO_ENV = {k: "" for k in FAKE_ENV}
 REQUIREMENT = "Add a NOTES.md file that explains how short codes are generated."
 
 NOTES_TEST = '''import unittest
@@ -29,9 +30,9 @@ class NotesTests(unittest.TestCase):
 '''
 
 
-class FakeAzure:
-    """Stands in for AzureOpenAIProvider: answers every role with a valid JSON contract."""
-    name = "fake-azure"
+class FakeModel:
+    """Stands in for OpenAIProvider / AzureOpenAIProvider: answers every role with a valid JSON contract."""
+    name = "fake-model"
 
     def __init__(self):
         self.roles = []
@@ -65,11 +66,11 @@ class FakeAzure:
         raise AssertionError(role)
 
 
-class DownAzure:
-    name = "down-azure"
+class DownModel:
+    name = "down-model"
 
     def generate(self, role, payload, ctx):
-        raise TransientError("azure-openai unreachable: APIConnectionError")
+        raise TransientError("openai unreachable: APIConnectionError")
 
 
 def run_cli(*args):
@@ -86,13 +87,18 @@ class FreeTextValidationTests(unittest.TestCase):
     def test_offline_is_refused(self):
         code, out = run_cli("run", "--requirement", REQUIREMENT)
         self.assertEqual(code, 2)
-        self.assertIn("needs --llm azure", out)
+        self.assertIn("needs a real model", out)
 
-    def test_azure_without_env_is_refused(self):
-        with mock.patch.dict(os.environ, {k: "" for k in FAKE_ENV}):
+    def test_real_model_without_env_is_refused(self):
+        with mock.patch.dict(os.environ, NO_ENV):
             code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "azure")
-        self.assertEqual(code, 2)
-        self.assertIn("AZURE_OPENAI_ENDPOINT", out)
+            self.assertEqual(code, 2)
+            self.assertIn("AZURE_OPENAI_ENDPOINT", out)
+            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "openai")
+            self.assertEqual(code, 2)
+            self.assertIn("OPENAI_API_KEY", out)
+            with self.assertRaisesRegex(SystemExit, "OPENAI_API_KEY"):   # scenarios too: no silent offline run
+                cli.build_llm("openai", cli.load_playbook("greenfield"), None)
 
     def test_scenario_and_requirement_together_is_refused(self):
         code, out = run_cli("run", "brownfield", "--requirement", REQUIREMENT, "--llm", "azure")
@@ -104,6 +110,7 @@ class FreeTextValidationTests(unittest.TestCase):
         self.assertIn("longer", cli.free_text_problem("x" * (cli.MAX_REQUIREMENT_CHARS + 1), "azure"))
         with mock.patch.dict(os.environ, FAKE_ENV):
             self.assertIsNone(cli.free_text_problem(REQUIREMENT, "azure"))
+            self.assertIsNone(cli.free_text_problem(REQUIREMENT, "openai"))
             self.assertIn("fault drills", cli.free_text_problem(REQUIREMENT, "azure", "bad-patch"))
 
     def test_custom_playbook_has_no_offline_answers(self):
@@ -124,17 +131,24 @@ class FreeTextRunTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
         shutil.rmtree(ROOT / "runs" / self.rid, ignore_errors=True)
 
-    def test_free_text_run_is_governed_end_to_end(self):
-        fake = FakeAzure()
+    def test_free_text_run_with_openai_is_governed_end_to_end(self):
+        self._governed_run("openai", cli.OpenAIProvider)
+
+    def test_free_text_run_with_azure_is_governed_end_to_end(self):
+        self._governed_run("azure", cli.AzureOpenAIProvider)
+
+    def _governed_run(self, llm, provider_cls):
+        fake = FakeModel()
         readme = (self.ws / "README.md").read_text()
         with mock.patch.dict(os.environ, FAKE_ENV), \
-                mock.patch.object(cli.AzureOpenAIProvider, "from_env", return_value=fake):
-            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "azure", "--workspace", str(self.ws),
+                mock.patch.object(provider_cls, "from_env", return_value=fake):
+            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", llm, "--workspace", str(self.ws),
                                 "--run-id", self.rid)
             self.assertEqual(code, 2, out)                       # stops for the human release approval
             state = json.loads((ROOT / "runs" / self.rid / "state.json").read_text())
             self.assertEqual(state["scenario"], "custom")
             self.assertEqual(state["options"]["requirement"], REQUIREMENT)
+            self.assertEqual(state["options"]["llm"], llm)
             self.assertEqual(state["stages"]["release_readiness"]["status"], "awaiting_approval")
             self.assertEqual(state["stages"]["threat_model"]["status"], "succeeded")
             self.assertEqual(run_cli("approve", self.rid, "release", "--by", "tester")[0], 0)
@@ -151,9 +165,9 @@ class FreeTextRunTests(unittest.TestCase):
 
     def test_model_outage_fails_safely_without_replaying_a_scenario(self):
         with mock.patch.dict(os.environ, FAKE_ENV), \
-                mock.patch.object(cli.AzureOpenAIProvider, "from_env", return_value=DownAzure()), \
+                mock.patch.object(cli.OpenAIProvider, "from_env", return_value=DownModel()), \
                 mock.patch("asdlc.engine.time.sleep"), mock.patch("asdlc.llm.time.sleep"):
-            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "azure", "--workspace", str(self.ws),
+            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "openai", "--workspace", str(self.ws),
                                 "--run-id", self.rid)
         self.assertEqual(code, 2, out)
         state = json.loads((ROOT / "runs" / self.rid / "state.json").read_text())

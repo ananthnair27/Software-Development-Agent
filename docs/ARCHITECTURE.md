@@ -22,7 +22,7 @@ flowchart TB
     A5[Codebase analyst]
     A6[Test runner] & A7[Security reviewer] & A8[Docs] --> A9[Release]
   end
-  LLM[LLM provider<br/>Azure OpenAI or offline playbook<br/>retry -> circuit breaker -> fallback]
+  LLM[LLM provider<br/>OpenAI, Azure OpenAI or offline playbook<br/>retry -> circuit breaker -> fallback]
   WS[(Workspace:<br/>URL shortener code)]
   Agents -- JSON contracts --> LLM
   ENG --> Agents
@@ -131,7 +131,7 @@ flowchart TD
 3. **Evidence-bound approvals.** A human approves *this* plan, not "whatever the agent does next".
 4. **Fingerprint-based re-planning** (like a build system): correct invalidation, cheap resume, reuse.
 5. **Policy as data.** Security/compliance own `policy.json`; agents are forbidden from editing it.
-6. **Offline playbook provider by default.** Demos and CI are reproducible; Azure OpenAI is one flag away and is
+6. **Offline playbook provider by default.** Demos and CI are reproducible; a real model (OpenAI or Azure OpenAI) is one flag away and is
    governed identically. (In a real system, recorded model responses are also how you regression-test prompts.)
 7. **Standard library only.** Zero supply-chain risk, runs on any laptop; trade-off: hand-written HTTP routing.
 

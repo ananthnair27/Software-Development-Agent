@@ -40,7 +40,7 @@ Run: `python -m unittest discover -s tests -t .` and `cd workspace && python -m 
 ## Limitations
 
 - Offline mode replays reviewed responses: it proves orchestration and governance, not model reasoning.
-  `--llm azure` exercises a real model under the same contracts, but prompts are not tuned.
+  `--llm openai` / `--llm azure` exercise a real model under the same contracts, but prompts are not tuned.
 - Single-process orchestrator; state in JSON files (no multi-user locking).
 - Brownfield reasoning is Python-specific (AST); other languages need tree-sitter or LSP.
 - The URL shortener is single-node (SQLite); no auth on management endpoints; no DNS-based SSRF check (accepted risk A4).

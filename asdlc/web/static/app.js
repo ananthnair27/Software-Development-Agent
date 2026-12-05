@@ -38,29 +38,32 @@ function refreshForm() {
   $("requirement-block").hidden = !typed;
   $("scenario-block").hidden = typed;
   const offline = document.querySelector("input[name=llm][value=offline]");
-  const azure = document.querySelector("input[name=llm][value=azure]");
-  azure.disabled = !cfg.azure_configured;
   offline.disabled = typed;
-  if (typed && cfg.azure_configured) azure.checked = true;
-  if (!cfg.azure_configured) offline.checked = true;
+  for (const p of cfg.providers) document.querySelector(`input[name=llm][value=${p.id}]`).disabled = !p.configured;
+  const ready = cfg.providers.filter((p) => p.configured);
+  const checked = document.querySelector("input[name=llm]:checked");
+  if (!checked || checked.disabled) {
+    if (typed && ready.length) document.querySelector(`input[name=llm][value=${ready[0].id}]`).checked = true;
+    else offline.checked = true;
+  }
   const hint = $("llm-hint");
   hint.className = "hint";
-  if (!cfg.azure_configured) {
-    hint.textContent = `Azure OpenAI is not configured. Set ${cfg.azure_vars.join(", ")} in the shell, ` +
-      "then restart python -m asdlc ui.";
-    if (typed) {
-      hint.textContent += " Typed requirements need it, so only the built-in scenarios can run now.";
-      hint.className = "hint warn";
-    }
+  const missing = cfg.providers.filter((p) => !p.configured)
+    .map((p) => `${p.label} is not configured (set ${p.env.join(", ")} in the shell, then restart python -m asdlc ui).`);
+  if (typed && !ready.length) {
+    hint.textContent = "Typed requirements need a real model, so only the built-in scenarios can run now. " +
+      missing.join(" ");
+    hint.className = "hint warn";
   } else if (typed) {
-    hint.textContent = "Typed requirements always use Azure OpenAI.";
+    hint.textContent = ["Typed requirements always use a real model.", ...missing].join(" ");
   } else {
-    hint.textContent = "Offline replays reviewed answers. Azure asks the real model, with the playbook as fallback.";
+    hint.textContent = ["Offline replays reviewed answers. A real model is asked first, with the playbook as fallback.",
+                        ...missing].join(" ");
   }
   const sc = cfg.scenarios.find((s) => s.id === $("scenario").value);
   $("scenario-text").textContent = sc ? `“${sc.requirement}”` : "";
   refreshWorkspaceHint();
-  $("start").disabled = typed && !cfg.azure_configured;
+  $("start").disabled = typed && !ready.length;
 }
 
 function refreshWorkspaceHint() {
@@ -167,7 +170,8 @@ function render(d) {
   const st = $("run-status");
   st.className = `pill ${d.status}`;
   st.textContent = STATUS_TEXT[d.status] || d.status;
-  const llmName = d.llm === "azure" ? "Azure OpenAI" : d.llm ? "offline playbook" : "";
+  const provider = cfg.providers.find((p) => p.id === d.llm);
+  const llmName = provider ? provider.label : d.llm ? "offline playbook" : "";
   $("run-meta").textContent = [d.scenario === "custom" ? "typed requirement" : d.scenario, llmName,
                                d.workspace && `workspace ${d.workspace}`].filter(Boolean).join(" · ");
   $("run-requirement").textContent = d.requirement || "";
@@ -275,16 +279,22 @@ async function control(action) {
 // ------------------------------------------------------------------ boot
 async function boot() {
   cfg = await api("/api/config");
-  const az = $("badge-azure");
-  az.textContent = `Azure OpenAI: ${cfg.azure_configured ? "configured" : "not configured"}`;
-  az.classList.toggle("on", cfg.azure_configured);
+  for (const p of cfg.providers) {
+    const badge = el("span", p.configured ? "badge on" : "badge", `${p.label}: ${p.configured ? "configured" : "not configured"}`);
+    $("badges").insertBefore(badge, $("badge-langfuse"));
+    const label = el("label");
+    const radio = el("input");
+    radio.type = "radio"; radio.name = "llm"; radio.value = p.id;
+    label.append(radio, document.createTextNode(` ${p.label}`));
+    $("llm-options").append(label);
+  }
   const lf = $("badge-langfuse");
   lf.textContent = `Langfuse: ${cfg.langfuse_enabled ? "on" : "off"}`;
   lf.title = cfg.langfuse;
   lf.classList.toggle("on", cfg.langfuse_enabled);
   $("requirement").maxLength = cfg.max_requirement_chars;
   for (const s of cfg.scenarios) $("scenario").append(new Option(s.id, s.id));
-  if (!cfg.azure_configured) document.querySelector("input[name=mode][value=scenario]").checked = true;
+  if (!cfg.providers.some((p) => p.configured)) document.querySelector("input[name=mode][value=scenario]").checked = true;
   document.querySelectorAll("input[name=mode], input[name=llm]").forEach((i) => i.addEventListener("change", refreshForm));
   $("scenario").addEventListener("change", refreshForm);
   $("workspace").addEventListener("change", refreshWorkspaceHint);

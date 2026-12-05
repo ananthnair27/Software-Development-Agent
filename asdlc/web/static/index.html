@@ -10,8 +10,7 @@
 <body>
 <header>
   <h1>Agentic SDLC orchestrator</h1>
-  <div class="badges">
-    <span id="badge-azure" class="badge">Azure OpenAI: …</span>
+  <div class="badges" id="badges">
     <span id="badge-langfuse" class="badge">Langfuse: …</span>
   </div>
 </header>
@@ -29,8 +28,8 @@
         <label for="requirement">Requirement</label>
         <textarea id="requirement" rows="7"
                   placeholder="e.g. Add a GET /api/v1/links endpoint that lists the 20 most recent links, newest first."></textarea>
-        <p class="hint" id="requirement-hint">New requirements are interpreted by Azure OpenAI. Offline mode can only
-          replay the three built-in scenarios.</p>
+        <p class="hint" id="requirement-hint">New requirements are interpreted by a real model (OpenAI or Azure OpenAI).
+          Offline mode can only replay the three built-in scenarios.</p>
       </div>
 
       <div id="scenario-block" hidden>
@@ -42,7 +41,7 @@
       <fieldset>
         <legend>Model</legend>
         <label><input type="radio" name="llm" value="offline" checked> Offline (reviewed playbook, no keys)</label>
-        <label><input type="radio" name="llm" value="azure"> Azure OpenAI</label>
+        <div id="llm-options"></div>
         <p class="hint" id="llm-hint"></p>
       </fieldset>
 
