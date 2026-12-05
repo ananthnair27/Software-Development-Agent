@@ -25,6 +25,8 @@ CATEGORY = {
     "gate": "gate",
     "approval": "approval", "approval_recorded": "approval",
     "decision": "decision",
+    "branch_pushed": "publish", "pr_opened": "publish", "pr_updated": "publish", "pr_update_failed": "publish",
+    "publish_skipped": "publish",
 }
 
 
@@ -136,6 +138,18 @@ def _summary(t: str, d: dict) -> tuple[str, str]:
         return level, f"Approval '{d.get('checkpoint', '')}': {dec}{who}"
     if t == "approval_recorded":
         return "info", f"Decision recorded on '{d.get('checkpoint')}': {d.get('decision')} by {d.get('approver')}"
+    if t == "branch_pushed":
+        return "info", f"Pushed branch {d.get('branch')} ({len(d.get('files') or [])} file(s)) to " \
+                       f"{d.get('repository')} · credentials: {d.get('credentials')}"
+    if t == "pr_opened":
+        return "ok", f"Pull request #{d.get('number')} {d.get('action', 'opened')}: {d.get('branch')} -> " \
+                     f"{d.get('base')} · {d.get('url')}"
+    if t == "pr_updated":
+        return "info", f"Pull request updated: {d.get('change', '')}"
+    if t == "pr_update_failed":
+        return "warn", f"Could not update the pull request: {d.get('error', '')}"
+    if t == "publish_skipped":
+        return "info", f"Nothing to publish: {d.get('reason', '')}"
     if t == "decision":
         dec = d.get("decision", {})
         return "info", f"Decision {dec.get('id', '')}: {dec.get('title', '')}"
@@ -150,6 +164,8 @@ def describe(event: dict) -> dict:
     level, text = _summary(t, d)
     out = {"seq": event.get("seq"), "ts": event.get("ts", ""), "type": t, "stage": event.get("stage"),
            "actor": event.get("actor"), "category": CATEGORY.get(t, "other"), "level": level, "text": text[:600]}
+    if t == "pr_opened" and str(d.get("url", "")).startswith("https://github.com/"):
+        out["url"] = d["url"]
     if t == "llm_call":
         out["tokens"] = d.get("tokens") or {}
         out["seconds"] = d.get("seconds")

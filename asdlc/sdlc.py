@@ -9,10 +9,13 @@ r"""The standard SDLC graph.
                          \___________________________|___________________________/
                                                      v
                                              release_readiness (human approval)
+                                                     v
+                                             publish? (--publish: branch + pull request on GitHub)
 """
 
 from __future__ import annotations
 
+from . import publish as publish_mod
 from .agents import analysis, implementation, planning, release, requirements, verification
 from .graph import Gate, Graph, Stage
 
@@ -68,6 +71,11 @@ def build_graph() -> tuple[Graph, dict[str, Stage]]:
                                            "summary": "Release candidate is ready. Checklist:\n" + "\n".join(
                                                f"- [{'x' if c['ok'] else ' '}] {c['check']}" for c in out["checklist"])},
                 description="Aggregate evidence; human release approval"))
+    # never rolls back the workspace: a failed push leaves the approved change in place to publish again
+    g.add(Stage("publish", publish_mod.publish, ["release_readiness"], max_retries=1,
+                condition=lambda ctx: bool(ctx.options.get("publish")),
+                entry_gates=[Gate("release_approved", publish_mod.check_release_approved)],
+                description="Commit on agent/<run-id>, push, open a pull request against main (after approval)"))
     g.validate()
 
     optional = {

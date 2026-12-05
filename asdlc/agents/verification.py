@@ -25,12 +25,17 @@ def failing_tests(output: str) -> list[str]:
     return names[:20]
 
 
+GITHUB_SECRETS = ("GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
 def run_suite(workspace: Path, kind: str) -> dict:
     """Run tests/<kind> in the workspace. Shared by the test stages and the implementer's self-check."""
     test_dir = workspace / "tests" / kind
     if not test_dir.exists():
         return {"kind": kind, "ran": 0, "failures": 0, "errors": 0, "passed": False, "failing": [], "output": ""}
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(workspace))
+    # agent-written code runs here: it gets no GitHub credentials (those can push to the repository)
+    env = {k: v for k, v in os.environ.items() if k not in GITHUB_SECRETS}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(workspace))
     try:
         proc = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", f"tests/{kind}", "-t", "."],
                               cwd=workspace, capture_output=True, text=True, timeout=300, env=env)

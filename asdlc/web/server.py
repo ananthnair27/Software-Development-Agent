@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .. import cli, tracing
+from .. import cli, publish, tracing
 from . import activity
 from ..approvals import ApprovalGateway
 from ..sdlc import build_graph
@@ -108,8 +108,19 @@ class RunManager:
         return rid
 
     def _prepare_workspace(self, choice: str, run_id: str) -> Path:
-        """'empty' -> new empty folder; 'shortener' -> copy of the repo's workspace/; 'run:<id>' -> reuse it."""
+        """'app' -> the app repository's latest main; 'empty' -> new empty folder;
+        'shortener' -> copy of the repo's workspace/; 'run:<id>' -> reuse it."""
         target = self.workspaces / run_id
+        if choice == "app":
+            try:
+                pub = publish.resolve_target(None)
+                token, how = publish.resolve_token()
+                if not token:
+                    raise ApiError(400, f"cannot read the app repository: {how}")
+                publish.export_app(pub, token, target)
+            except (publish.PublishError, publish.TransientError) as err:
+                raise ApiError(400, f"cannot copy the app repository: {err}") from None
+            return target
         if choice == "empty":
             target.mkdir(parents=True, exist_ok=False)
             return target
@@ -128,7 +139,7 @@ class RunManager:
             if not ws.is_dir():
                 raise ApiError(400, f"the workspace of run {other} no longer exists")
             return ws
-        raise ApiError(400, "workspace must be 'empty', 'shortener' or 'run:<run id>'")
+        raise ApiError(400, "workspace must be 'app', 'empty', 'shortener' or 'run:<run id>'")
 
     def start(self, body: dict) -> str:
         requirement = str(body.get("requirement") or "").strip()
@@ -150,6 +161,8 @@ class RunManager:
         run_id = self._new_run_id(kind)
         workspace = self._prepare_workspace(str(body.get("workspace") or "shortener"), run_id)
         args = ["run", kind, "--run-id", run_id, "--workspace", str(workspace), "--llm", llm]
+        if body.get("publish") is True:
+            args.append("--publish")
         if kind == cli.CUSTOM:
             req_file = self.runs / run_id / "requirement.txt"   # a file: no length or quoting limits on argv
             req_file.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +264,7 @@ class RunManager:
                 "pending": [{"checkpoint": cp, "stage": v.get("stage"), "summary": v.get("summary", "")}
                             for cp, v in sorted(pending.items())],
                 "artifacts": artifacts, "trace_urls": tracing.trace_urls(run_dir),
+                "publish": bool(st.get("options", {}).get("publish")), "pull_request": _pull_request(st),
                 "log": _tail(run_dir / "ui.log", 12000)}
 
     def artifact(self, run_id: str, name: str) -> str:
@@ -270,6 +284,14 @@ def _requirement_of(state: dict) -> str:
         return opts["requirement"]
     intake = state.get("outputs", {}).get("intake", {})
     return intake.get("requirement", "")
+
+
+def _pull_request(state: dict) -> Optional[dict]:
+    out = state.get("outputs", {}).get("publish") or {}
+    url = out.get("url")
+    if not out.get("published") or not isinstance(url, str) or not url.startswith("https://github.com/"):
+        return None
+    return {"url": url, "number": out.get("number"), "branch": out.get("branch"), "base": out.get("base")}
 
 
 def _started_stages(audit_path: Path) -> set[str]:
@@ -350,7 +372,7 @@ def config(manager: RunManager) -> dict:
     return {"providers": providers,
             "langfuse": tracing.describe(), "langfuse_enabled": tracing.enabled(), "scenarios": scenarios,
             "shortener_available": (manager.root / "workspace").is_dir(), "active_run": manager.active(),
-            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS}
+            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS, "publish": publish.availability()}
 
 
 # ----------------------------------------------------------------------------- HTTP
@@ -485,6 +507,13 @@ def make_handler(manager: RunManager, port_ref: list[int]):
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "resume":
                 manager.resume(parts[2])
                 self._json(202, {"ok": True})
+            elif parts == ["api", "app-repo", "seed"]:
+                if manager.active():
+                    raise ApiError(409, "wait for the current run to stop first")
+                try:
+                    self._json(200, publish.seed_app_repo())
+                except (publish.PublishError, publish.TransientError) as err:
+                    raise ApiError(400, f"seed failed: {err}") from None
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "stop":
                 manager.stop(parts[2])
                 self._json(200, {"ok": True})
