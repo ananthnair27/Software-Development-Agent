@@ -11,7 +11,7 @@ The interesting part is the **orchestrator** (`asdlc/`) that builds and changes 
 ## Quick start (Python 3.10+)
 
 ```bash
-pip install -r requirements.txt     # langgraph, langchain-openai, langsmith
+pip install -r requirements.txt     # langgraph, langchain-openai, langfuse
 python demo.py                      # 3 scenarios + human approvals + re-plan + 4 fault drills (~30 s)
 python -m unittest discover -s tests -t .              # orchestrator tests (32)
 cd workspace && python -m unittest discover -s tests -t .   # product tests (34)
@@ -29,7 +29,7 @@ standard library only.
 | Task decomposition with dependencies | `asdlc/agents/planning.py`, `asdlc/graph.py::task_dag` (DAG, file-conflict edges, parallel waves) |
 | Codebase reasoning (brownfield) | `asdlc/agents/analysis.py` (AST scan, import graph, routes, tables, impact analysis) |
 | Orchestration: DAG, gates, parallel + join | `asdlc/sdlc.py`, `asdlc/graph.py`, `asdlc/engine.py` (compiled to a **LangGraph** `StateGraph`) |
-| Observability (optional) | **LangSmith** tracing, `asdlc/tracing.py` |
+| Observability (optional) | **Langfuse** tracing, `asdlc/tracing.py` |
 | Cross-stage context + decision lineage | `asdlc/context.py` (`ctx.decide(..., based_on=[...])`) |
 | Human approval checkpoints | `asdlc/approvals.py` (evidence-bound approvals) |
 | Retries, fallback, rollback, safe stop | `asdlc/engine.py`, `asdlc/llm.py` (circuit breaker), `asdlc/workspace.py` |
@@ -70,23 +70,24 @@ The Azure call goes through LangChain's `AzureChatOpenAI` (`langchain-openai`).
 Model output must match the same JSON contracts (`asdlc/llm.py::CONTRACTS`) and passes through the same
 policy checks, gates and approvals. If Azure is down, retries -> circuit breaker -> offline fallback.
 
-## Tracing with LangSmith (optional)
+## Tracing with Langfuse (optional)
 
-LangSmith is the observability layer for the LangGraph run. It is off unless you set:
+Langfuse is the observability layer for the LangGraph run. It is off unless both keys are set:
 
 ```bash
-export LANGSMITH_TRACING=true
-export LANGSMITH_API_KEY=lsv2_...
-export LANGSMITH_PROJECT=asdlc          # optional
+export LANGFUSE_PUBLIC_KEY=pk-lf-...
+export LANGFUSE_SECRET_KEY=sk-lf-...
+export LANGFUSE_BASE_URL=https://cloud.langfuse.com   # or your self-hosted Langfuse (LANGFUSE_HOST also works)
 python -m asdlc run brownfield --llm azure
 ```
 
-Each `run`, `resume` or `revise` becomes one trace named `asdlc:<scenario>` (tagged with the scenario and
-LLM, with the run id in metadata). Inside it, every SDLC stage is a child run (the LangGraph node), and every
-model call is nested under its stage as `llm_call` (role, payload, validated JSON, retries, fallback); with
-`--llm azure` the `AzureChatOpenAI` call underneath also shows prompt, tokens and latency. Use it to debug
-prompts, compare runs and watch latency and cost. The hash-chained `runs/<id>/audit.jsonl` remains the
-system of record for approvals and policy decisions; LangSmith does not replace it.
+Each `run`, `resume` or `revise` becomes one trace named `asdlc:<scenario>`, tagged with the scenario and LLM.
+The run id is the Langfuse session id, so a run and its resumes appear together. Inside the trace, every SDLC
+stage is a span (the LangGraph node, recorded by Langfuse's LangChain `CallbackHandler`), and every model call
+is nested under its stage as `llm_call` (role, payload, validated JSON, retries, fallback). With `--llm azure`,
+the `AzureChatOpenAI` call underneath is a generation with prompt, tokens and latency. Use it to debug prompts,
+compare runs and watch latency and cost. The hash-chained `runs/<id>/audit.jsonl` remains the system of record
+for approvals and policy decisions; Langfuse does not replace it.
 
 ## Docs
 

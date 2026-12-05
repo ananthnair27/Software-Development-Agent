@@ -63,7 +63,7 @@ class AzureOpenAIProvider:
     """Real model: Azure OpenAI through LangChain's AzureChatOpenAI (JSON mode).
 
     Retries are left to ResilientLLM (client max_retries=0) so the circuit breaker
-    sees every failure. With LangSmith tracing on, each call is a nested LLM run.
+    sees every failure. With Langfuse tracing on, each call is a nested generation.
     """
     name = "azure-openai"
 
@@ -152,9 +152,13 @@ class ResilientLLM:
         if opened:
             ctx.audit.record("circuit_opened", stage, provider=self.primary.name, cooldown_s=self.cooldown_s)
 
-    @tracing.traceable(run_type="chain", name="llm_call",
-                       process_inputs=lambda i: {k: i.get(k) for k in ("role", "stage", "payload")})
     def generate(self, role: str, payload: dict, ctx, stage: str = "") -> dict:
+        with tracing.span("llm_call", input={"role": role, "stage": stage, "payload": payload}) as obs:
+            result = self._generate(role, payload, ctx, stage)
+            tracing.set_output(obs, result)
+            return result
+
+    def _generate(self, role: str, payload: dict, ctx, stage: str) -> dict:
         last: Optional[Exception] = None
         if not self._circuit_open():
             for attempt in range(self.max_retries + 1):
