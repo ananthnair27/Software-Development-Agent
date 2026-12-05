@@ -83,6 +83,32 @@ function refreshWorkspaceHint() {
   if (sc === "brownfield") text += " Brownfield expects the output of a greenfield run.";
   if (sc === "ambiguous") text += " Ambiguous expects the output of a brownfield run.";
   $("workspace-hint").textContent = text.trim();
+  refreshPublish();
+}
+
+let publishTouched = false;   // keep the person's own choice once they change the box
+
+function refreshPublish() {
+  const box = $("publish"), hint = $("publish-hint"), pub = cfg.publish || {};
+  const v = $("workspace").value;
+  hint.className = "hint";
+  if (!pub.available) {
+    box.checked = false; box.disabled = true;
+    hint.textContent = `Not available: ${pub.reason || "unknown"}. Set GITHUB_TOKEN (see .env.example) or run ` +
+      "gh auth login, then restart python -m asdlc ui.";
+    hint.className = "hint warn";
+    return;
+  }
+  box.disabled = false;
+  if (!publishTouched) box.checked = v !== "empty";
+  let text = `After you approve the release, the agent commits its change on a new branch agent/<run id> in ` +
+    `${pub.repository}, pushes it with ${pub.credentials} and opens a pull request against ${pub.base}. ` +
+    "It never pushes to main; CI checks the pull request.";
+  if (v === "empty") {
+    text += " A run on an empty folder cannot be published: the change must start from the shortener on main.";
+    hint.className = "hint warn";
+  }
+  hint.textContent = text;
 }
 
 function fillWorkspaces() {
@@ -103,7 +129,7 @@ function fillWorkspaces() {
 async function startRun(ev) {
   ev.preventDefault();
   $("form-error").textContent = "";
-  const body = { llm: llm(), workspace: $("workspace").value };
+  const body = { llm: llm(), workspace: $("workspace").value, publish: $("publish").checked };
   if (mode() === "requirement") {
     body.requirement = $("requirement").value.trim();
     if (!body.requirement) { $("form-error").textContent = "Type a requirement first."; return; }
@@ -196,6 +222,15 @@ function render(d) {
     });
   } else if (cfg.langfuse_enabled) {
     trace.textContent = "Langfuse: the trace link appears once the run has started.";
+  }
+  const pr = $("run-pr");
+  pr.replaceChildren();
+  if (d.pull_request) {
+    const a = el("a", "", `#${d.pull_request.number} (${d.pull_request.branch} → ${d.pull_request.base})`);
+    a.href = d.pull_request.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+    pr.append("Pull request: ", a);
+  } else if (d.publish) {
+    pr.textContent = "Pull request: opened after you approve the release.";
   }
   $("run-reason").textContent = !d.working && d.stop_reason ? `Stopped: ${d.stop_reason}` : "";
 
@@ -311,7 +346,13 @@ function addActivity(e) {
   const atBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 20;
   const li = el("li", `lv-${e.level} cat-${e.category}`);
   const time = e.ts ? new Date(e.ts).toLocaleTimeString([], { hour12: false }) : "";
-  li.append(el("span", "t", time), el("span", "s", e.stage || "run"), el("span", "x", e.text));
+  const text = el("span", "x", e.text);
+  if (e.url && e.url.startsWith("https://github.com/")) {
+    const a = el("a", "", " open");
+    a.href = e.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+    text.append(a);
+  }
+  li.append(el("span", "t", time), el("span", "s", e.stage || "run"), text);
   li.title = `#${e.seq} ${e.type}`;
   li.hidden = !actVisible(e);
   li.dataset.idx = String(e.seq);
@@ -384,6 +425,7 @@ async function boot() {
   document.querySelectorAll("input[name=mode], input[name=llm]").forEach((i) => i.addEventListener("change", refreshForm));
   $("scenario").addEventListener("change", refreshForm);
   $("workspace").addEventListener("change", refreshWorkspaceHint);
+  $("publish").addEventListener("change", () => { publishTouched = true; });
   $("run-form").addEventListener("submit", startRun);
   $("stop").addEventListener("click", () => control("stop"));
   $("resume").addEventListener("click", () => control("resume"));

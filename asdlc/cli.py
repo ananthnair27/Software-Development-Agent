@@ -3,6 +3,7 @@
   python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
                                  [--answers FILE] [--fault KIND] [--llm offline|gateway|openai|azure]
   python -m asdlc run --requirement TEXT --llm gateway|openai|azure [--workspace DIR] ...   # free-text requirement
+  python -m asdlc run ... --publish     # after release approval: push agent/<run-id> and open a PR on GitHub
   python -m asdlc ui [--port 8765]                       # local web UI on 127.0.0.1
   python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
   python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
@@ -138,6 +139,9 @@ def execute(run_id: str, opts: dict, interactive: bool = False) -> str:
         tracing.shutdown()
     history = update_history(RUNS / "metrics_history.json", run_id, opts["scenario"], status, metrics.summary())
     summary_path = write_summary(ctx, status, engine, RUNS / "metrics_history.json")
+    if status == "completed" and ctx.output("publish").get("published"):
+        from .publish import attach_summary
+        attach_summary(ctx, (ctx.run_dir / summary_path).read_text())
     _print_result(run_id, status, engine, ctx, summary_path, history)
     return status
 
@@ -163,6 +167,11 @@ def _print_result(run_id, status, engine, ctx, summary_path, history) -> None:
     urls = tracing.trace_urls(ctx.run_dir)
     if urls:
         print(f"  trace:   {urls[-1]}")
+    pr = ctx.output("publish")
+    if pr.get("url"):
+        print(f"  pull request: {pr['url']}  (branch {pr['branch']} -> {pr['base']})")
+    elif ctx.options.get("publish") and engine.status.get("publish") == "failed":
+        print("  pull request: not opened, see the publish stage error above; fix it and resume the run")
     print(f"  history: {history}")
     print(f"  summary: {ctx.run_dir / summary_path}\n")
 
@@ -183,6 +192,9 @@ def main(argv=None) -> int:
     r.add_argument("--answers", help="JSON file with answers to clarification questions")
     r.add_argument("--fault", choices=FAULTS)
     r.add_argument("--llm", choices=LLM_KINDS, default="offline")
+    r.add_argument("--publish", action="store_true",
+                   help="after release approval, push the change on agent/<run-id> and open a pull request "
+                        "(needs GITHUB_TOKEN or `gh auth login`)")
 
     for name in ("resume", "revise"):
         s = sub.add_parser(name)
@@ -190,6 +202,7 @@ def main(argv=None) -> int:
         s.add_argument("--answers")
         s.add_argument("--approvals")
         s.add_argument("--interactive", action="store_true")
+        s.add_argument("--publish", action="store_true", help="also open a pull request once the release is approved")
     a = sub.add_parser("approve")
     a.add_argument("run_id")
     a.add_argument("checkpoint")
@@ -224,7 +237,7 @@ def main(argv=None) -> int:
             p.error("give a scenario (greenfield, brownfield, ambiguous) or --requirement TEXT")
         run_id = args.run_id or f"{args.scenario}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         opts = {"scenario": args.scenario, "workspace": str(Path(args.workspace).resolve()), "llm": args.llm,
-                "approvals": args.approvals, "fault": args.fault,
+                "approvals": args.approvals, "fault": args.fault, "publish": args.publish,
                 "answers": json.loads(Path(args.answers).read_text()) if args.answers else {}}
         if args.scenario == CUSTOM:
             opts["requirement"] = requirement.strip()
@@ -242,6 +255,8 @@ def main(argv=None) -> int:
             opts["answers"] = json.loads(Path(args.answers).read_text())
         if args.approvals:
             opts["approvals"] = args.approvals
+        if args.publish:
+            opts["publish"] = True
         (RUNS / args.run_id / "STOP").unlink(missing_ok=True)
         status = execute(args.run_id, opts, args.interactive)
         return 0 if status == "completed" else 2

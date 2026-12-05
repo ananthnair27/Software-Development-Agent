@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .. import cli, tracing
+from .. import cli, publish, tracing
 from . import activity
 from ..approvals import ApprovalGateway
 from ..sdlc import build_graph
@@ -150,6 +150,8 @@ class RunManager:
         run_id = self._new_run_id(kind)
         workspace = self._prepare_workspace(str(body.get("workspace") or "shortener"), run_id)
         args = ["run", kind, "--run-id", run_id, "--workspace", str(workspace), "--llm", llm]
+        if body.get("publish") is True:
+            args.append("--publish")
         if kind == cli.CUSTOM:
             req_file = self.runs / run_id / "requirement.txt"   # a file: no length or quoting limits on argv
             req_file.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +253,7 @@ class RunManager:
                 "pending": [{"checkpoint": cp, "stage": v.get("stage"), "summary": v.get("summary", "")}
                             for cp, v in sorted(pending.items())],
                 "artifacts": artifacts, "trace_urls": tracing.trace_urls(run_dir),
+                "publish": bool(st.get("options", {}).get("publish")), "pull_request": _pull_request(st),
                 "log": _tail(run_dir / "ui.log", 12000)}
 
     def artifact(self, run_id: str, name: str) -> str:
@@ -270,6 +273,14 @@ def _requirement_of(state: dict) -> str:
         return opts["requirement"]
     intake = state.get("outputs", {}).get("intake", {})
     return intake.get("requirement", "")
+
+
+def _pull_request(state: dict) -> Optional[dict]:
+    out = state.get("outputs", {}).get("publish") or {}
+    url = out.get("url")
+    if not out.get("published") or not isinstance(url, str) or not url.startswith("https://github.com/"):
+        return None
+    return {"url": url, "number": out.get("number"), "branch": out.get("branch"), "base": out.get("base")}
 
 
 def _started_stages(audit_path: Path) -> set[str]:
@@ -350,7 +361,7 @@ def config(manager: RunManager) -> dict:
     return {"providers": providers,
             "langfuse": tracing.describe(), "langfuse_enabled": tracing.enabled(), "scenarios": scenarios,
             "shortener_available": (manager.root / "workspace").is_dir(), "active_run": manager.active(),
-            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS}
+            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS, "publish": publish.availability(manager.root)}
 
 
 # ----------------------------------------------------------------------------- HTTP
