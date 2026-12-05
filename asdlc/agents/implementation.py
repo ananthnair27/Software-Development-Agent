@@ -5,6 +5,7 @@ Defence in depth: every proposed edit is policy-checked *before* it is written.
 
 from __future__ import annotations
 
+import contextvars
 import difflib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -74,7 +75,9 @@ def implement(ctx) -> dict:
     for i, wave in enumerate(plan["waves"]):
         ctx.audit.record("wave_started", "implement", wave=i + 1, tasks=wave)
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="task") as pool:
-            results = list(pool.map(lambda tid: _run_task(ctx, by_id[tid], log), wave))
+            # copy_context: keeps each task's model calls inside the stage's trace span
+            futures = [pool.submit(contextvars.copy_context().run, _run_task, ctx, by_id[tid], log) for tid in wave]
+            results = [f.result() for f in futures]
         done += results
 
     findings = ctx.policy.check_changeset(log.changed_lines)

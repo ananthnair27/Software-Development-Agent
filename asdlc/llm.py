@@ -2,7 +2,7 @@
 
 * PlaybookProvider  - deterministic, offline. Replays reviewed responses from a
                       scenario playbook. Default: demos and CI never flake.
-* AzureOpenAIProvider - real model via Azure OpenAI chat completions (JSON mode).
+* AzureOpenAIProvider - real model via LangChain AzureChatOpenAI (JSON mode).
 * ResilientLLM      - bounded retries with backoff, then fallback provider.
 
 Every response is validated against a per-role contract before any agent uses
@@ -14,10 +14,9 @@ from __future__ import annotations
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 from typing import Optional
 
+from . import tracing
 from .context import StageError, TransientError
 
 # role -> required top-level keys of the JSON response (output contract)
@@ -41,6 +40,12 @@ SYSTEM_PROMPTS = {
 }
 
 
+def messages(role: str, payload: dict) -> list[dict]:
+    """The chat messages a model sees for one request (also what the offline replay stands in for)."""
+    return [{"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
+            {"role": "user", "content": json.dumps(payload, default=str)[:60000]}]
+
+
 def validate_contract(role: str, data: object) -> dict:
     if not isinstance(data, dict):
         raise StageError(f"{role}: model output is not a JSON object")
@@ -57,18 +62,27 @@ class PlaybookProvider:
         self.playbook = playbook
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
-        return self.playbook.respond(role, payload, ctx)
+        result = self.playbook.respond(role, payload, ctx)
+        tracing.llm_generation("replay-playbook", self.name, messages(role, payload), result)
+        return result
 
 
 class AzureOpenAIProvider:
+    """Real model: Azure OpenAI through LangChain's AzureChatOpenAI (JSON mode).
+
+    Retries are left to ResilientLLM (client max_retries=0) so the circuit breaker
+    sees every failure. With Langfuse tracing on, each call is a nested generation.
+    """
     name = "azure-openai"
 
     def __init__(self, endpoint: str, api_key: str, deployment: str, api_version: str = "2024-10-21",
                  timeout: float = 60.0) -> None:
-        self.url = (f"{endpoint.rstrip('/')}/openai/deployments/{deployment}/chat/completions"
-                    f"?api-version={api_version}")
-        self.api_key = api_key
-        self.timeout = timeout
+        from langchain_openai import AzureChatOpenAI   # imported lazily: offline mode needs no Azure SDK
+        self.deployment = deployment
+        self.chat = AzureChatOpenAI(
+            azure_endpoint=endpoint, api_key=api_key, azure_deployment=deployment, api_version=api_version,
+            temperature=0, timeout=timeout, max_retries=0,
+        ).bind(response_format={"type": "json_object"})
 
     @classmethod
     def from_env(cls) -> Optional["AzureOpenAIProvider"]:
@@ -79,28 +93,20 @@ class AzureOpenAIProvider:
         return cls(endpoint, key, deployment, os.environ.get("AZURE_OPENAI_API_VERSION", "2024-10-21"))
 
     def generate(self, role: str, payload: dict, ctx) -> dict:
-        body = {
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPTS[role] + f" Required keys: {CONTRACTS[role]}."},
-                {"role": "user", "content": json.dumps(payload, default=str)[:60000]},
-            ],
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-        }
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "api-key": self.api_key})
+        import openai
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read())
-        except urllib.error.HTTPError as err:
-            if err.code in (408, 429) or err.code >= 500:
-                raise TransientError(f"azure-openai HTTP {err.code}") from None
-            raise StageError(f"azure-openai HTTP {err.code}") from None
-        except (urllib.error.URLError, TimeoutError) as err:
-            raise TransientError(f"azure-openai unreachable: {err}") from None
+            config = {"run_name": "call-azure-openai", "callbacks": tracing.llm_callbacks(),
+                      "metadata": {"role": role, "deployment": self.deployment}}
+            msg = tracing.outside_graph_callbacks(self.chat.invoke, messages(role, payload), config=config)
+        except (openai.APITimeoutError, openai.APIConnectionError) as err:
+            raise TransientError(f"azure-openai unreachable: {type(err).__name__}") from None
+        except openai.APIStatusError as err:
+            if err.status_code in (408, 429) or err.status_code >= 500:
+                raise TransientError(f"azure-openai HTTP {err.status_code}") from None
+            raise StageError(f"azure-openai HTTP {err.status_code}") from None
         try:
-            return json.loads(data["choices"][0]["message"]["content"])
-        except (KeyError, IndexError, ValueError):
+            return json.loads(msg.content)
+        except (TypeError, ValueError):
             raise StageError("azure-openai returned malformed content") from None
 
 
@@ -150,19 +156,32 @@ class ResilientLLM:
                 opened = False
         if opened:
             ctx.audit.record("circuit_opened", stage, provider=self.primary.name, cooldown_s=self.cooldown_s)
+            tracing.event("open-circuit-breaker", "WARNING", provider=self.primary.name, cooldown_s=self.cooldown_s)
 
     def generate(self, role: str, payload: dict, ctx, stage: str = "") -> dict:
+        with tracing.llm_request(role, stage, payload) as obs:
+            result, provider = self._generate(role, payload, ctx, stage)
+            if obs is not None:
+                fell_back = self.fallback is not None and provider == self.fallback.name
+                obs.update(output=result, metadata={"stage": stage, "provider": provider},
+                           level="WARNING" if fell_back else None,
+                           status_message=f"fell back to {provider}" if fell_back else None)
+            return result
+
+    def _generate(self, role: str, payload: dict, ctx, stage: str) -> tuple[dict, str]:
         last: Optional[Exception] = None
         if not self._circuit_open():
             for attempt in range(self.max_retries + 1):
                 try:
                     result = validate_contract(role, self.primary.generate(role, payload, ctx))
                     self._on_result(True, ctx, stage)
-                    return result
+                    return result, self.primary.name
                 except TransientError as err:
                     last = err
                     ctx.audit.record("llm_retry", stage, provider=self.primary.name, attempt=attempt + 1,
                                      error=str(err))
+                    tracing.event("retry-llm-call", "WARNING", provider=self.primary.name, attempt=attempt + 1,
+                                  error=str(err))
                     if attempt < self.max_retries:
                         ctx.metrics.inc("retries")
                         time.sleep(self.backoff * (2 ** attempt))
@@ -174,4 +193,4 @@ class ResilientLLM:
         ctx.audit.record("llm_fallback", stage, from_provider=self.primary.name, to_provider=self.fallback.name,
                          reason=str(last))
         ctx.metrics.inc("fallbacks")
-        return validate_contract(role, self.fallback.generate(role, payload, ctx))
+        return validate_contract(role, self.fallback.generate(role, payload, ctx)), self.fallback.name

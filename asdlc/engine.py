@@ -1,4 +1,4 @@
-"""Stateful, non-linear orchestration engine.
+"""Stateful, non-linear orchestration engine, executed as a LangGraph StateGraph.
 
 Responsibilities (agents never do these themselves):
   * schedule stages from the dependency graph; run independent stages in parallel
@@ -20,11 +20,13 @@ import signal
 import threading
 import time
 import traceback
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+
+from . import tracing
 from . import workspace as ws
 from .approvals import APPROVED, DENIED, PENDING
 from .context import Decision, PolicyViolation, RunContext, StageError, TransientError, fingerprint
@@ -39,6 +41,20 @@ class GateFailed(StageError):
     pass
 
 
+def _merge(left: dict, right: dict) -> dict:
+    return {**(left or {}), **(right or {})}
+
+
+def node_id(stage: str) -> str:
+    """LangGraph node name for a stage. The "-agent" suffix makes Langfuse type the node as an agent."""
+    return f"{stage}-agent"
+
+
+class RunState(TypedDict):
+    """LangGraph state: stage -> final status for this invocation (parallel writes merge)."""
+    stages: Annotated[dict[str, str], _merge]
+
+
 class Engine:
     def __init__(self, graph: Graph, ctx: RunContext, optional_stages: dict[str, Stage],
                  max_workers: int = 4, backoff: float = 0.05) -> None:
@@ -47,13 +63,14 @@ class Engine:
         self.optional = optional_stages
         self.max_workers = max_workers
         self.backoff = backoff
-        self.state_path = ctx.run_dir / "state.json"
+        self.state_path = ctx.run_dir / "state.json" if ctx is not None else None
         self.status: dict[str, str] = {n: PENDING_S for n in graph.stages}
         self.prior: dict[str, dict] = {}
         self.records: dict[str, dict] = {}
         self.stop_reason: Optional[str] = None
         self._rollback_requests: list[tuple[str, str]] = []
         self._stop = threading.Event()
+        self._replan_requested = False
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ state
@@ -127,62 +144,107 @@ class Engine:
     def run(self) -> str:
         resumed = self.load_state()
         self.ctx.audit.record("run_started" if not resumed else "run_resumed", scenario=self.ctx.scenario,
-                              llm=getattr(self.ctx.llm, "name", "?"), options=self.ctx.options,
+                              llm=getattr(self.ctx.llm, "name", "?"), tracing=tracing.describe(), options=self.ctx.options,
                               graph={n: s.deps for n, s in self.graph.stages.items()})
         old_handler = None
         if threading.current_thread() is threading.main_thread():
             old_handler = signal.signal(signal.SIGINT, lambda *_: self.safe_stop("operator interrupt (Ctrl-C)"))
-        try:
-            self._loop()
-        finally:
-            if old_handler is not None:
-                signal.signal(signal.SIGINT, old_handler)
-        return self._finish()
+        with tracing.trace_run(self.ctx) as root:
+            try:
+                self._loop()
+            finally:
+                if old_handler is not None:
+                    signal.signal(signal.SIGINT, old_handler)
+            status = self._finish()
+            tracing.finish_run(root, status, self)
+        return status
 
-    def _ready(self) -> list[str]:
-        ready = []
+    # ------------------------------------------------------- LangGraph wiring
+    def compile(self):
+        """Compile the current stage graph into a LangGraph StateGraph.
+
+        One LangGraph node per SDLC stage. A stage with one dependency gets a plain
+        edge; a join (several dependencies) gets a waiting edge, so it fires only after
+        every upstream branch has finished. Independent branches run in the same
+        super-step, in parallel. Every node always runs, but a node whose stage is not
+        ready (a dependency failed, a safe stop happened, or a re-plan is pending) is a
+        no-op: its stage stays "pending", exactly like a stage the scheduler never started.
+        """
+        sg = StateGraph(RunState)
         for name in self.graph.topo_order():
-            if self.status.get(name) != PENDING_S:
-                continue
-            if all(self.status.get(d) in DONE for d in self.graph.stages[name].deps):
-                ready.append(name)
-        return ready
+            sg.add_node(node_id(name), self._node(name))
+        has_children = set()
+        for name, stage in self.graph.stages.items():
+            deps = [node_id(d) for d in sorted(stage.deps)]
+            has_children.update(stage.deps)
+            if not deps:
+                sg.add_edge(START, node_id(name))
+            elif len(deps) == 1:
+                sg.add_edge(deps[0], node_id(name))
+            else:
+                sg.add_edge(deps, node_id(name))       # join point: waits for all branches
+        for name in self.graph.stages:
+            if name not in has_children:
+                sg.add_edge(node_id(name), END)
+        return sg.compile()
+
+    def _node(self, name: str):
+        def run_stage(state: RunState) -> dict:
+            if self._kill_switch():
+                self.safe_stop("kill switch file present (STOP)")
+            stage = self.graph.stages[name]
+            with self._lock:
+                skip = ("safe stop" if self._stop.is_set() else "re-plan pending" if self._replan_requested
+                        else f"already {self.status.get(name)}" if self.status.get(name) != PENDING_S
+                        else "upstream not done" if not all(self.status.get(d) in DONE for d in stage.deps)
+                        else None)
+                if skip is None:
+                    self.status[name] = RUNNING
+            if skip is not None:
+                tracing.stage_passed_through(skip)
+                return {}
+            tracing.stage_started(stage)
+            try:
+                status = self._execute(stage)
+            except Exception as exc:  # engine bug guard
+                status = FAILED
+                self.ctx.audit.record("engine_error", name, error=repr(exc), tb=traceback.format_exc())
+            self.status[name] = status
+            if status == FAILED:
+                self.safe_stop(f"stage '{name}' failed")
+            elif status == BLOCKED:
+                self.safe_stop(f"stage '{name}' blocked by entry gate")
+            elif status == AWAITING:
+                self.safe_stop(f"stage '{name}' awaiting human approval")
+            if self.ctx.has_pending_inserts():
+                with self._lock:
+                    self._replan_requested = True   # finish this super-step, then recompile
+            self.save_state(RUNNING)
+            tracing.stage_finished(name, status, self.records.get(name, {}), self.ctx.outputs.get(name))
+            return {"stages": {name: status}}
+        run_stage.__name__ = node_id(name)
+        return run_stage
 
     def _loop(self) -> None:
-        running: dict[Future, str] = {}
-        with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="agent") as pool:
-            while True:
-                if self._kill_switch():
-                    self.safe_stop("kill switch file present (STOP)")
-                if not self._stop.is_set():
-                    for name in self._ready():
-                        self.status[name] = RUNNING
-                        running[pool.submit(self._execute, self.graph.stages[name])] = name
-                if not running:
-                    self._perform_rollback()  # only after parallel siblings have drained
-                    break
-                done, _ = wait(list(running), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    name = running.pop(fut)
-                    try:
-                        status = fut.result()
-                    except Exception as exc:  # engine bug guard
-                        status = FAILED
-                        self.ctx.audit.record("engine_error", name, error=repr(exc), tb=traceback.format_exc())
-                    self.status[name] = status
-                    if status == FAILED:
-                        self.safe_stop(f"stage '{name}' failed")
-                    elif status == BLOCKED:
-                        self.safe_stop(f"stage '{name}' blocked by entry gate")
-                    elif status == AWAITING:
-                        self.safe_stop(f"stage '{name}' awaiting human approval")
-                    for ins in self.ctx.take_pending_inserts():
-                        try:
-                            self._insert(ins)
-                        except GraphError as err:
-                            self.ctx.audit.record("replan_rejected", ins["name"], error=str(err))
-                            self.safe_stop(f"invalid re-plan: {err}")
-                    self.save_state(RUNNING)
+        """Run the compiled graph; recompile and continue whenever a stage re-plans it."""
+        while True:
+            self._replan_requested = False
+            app = self.compile()
+            config = tracing.graph_config(self.ctx, recursion_limit=4 * len(self.graph.stages) + 10,
+                                        max_concurrency=self.max_workers)
+            app.invoke({"stages": {}}, config=config)
+            inserted = False
+            for ins in self.ctx.take_pending_inserts():
+                try:
+                    self._insert(ins)
+                    inserted = True
+                except GraphError as err:
+                    self.ctx.audit.record("replan_rejected", ins["name"], error=str(err))
+                    self.safe_stop(f"invalid re-plan: {err}")
+            if not inserted or self._stop.is_set():
+                break
+            self.save_state(RUNNING)
+        self._perform_rollback()  # only after parallel siblings have drained
 
     def _finish(self) -> str:
         if all(s in DONE for s in self.status.values()):

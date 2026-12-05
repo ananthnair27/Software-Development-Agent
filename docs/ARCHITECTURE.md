@@ -63,8 +63,21 @@ flowchart LR
   Inside `implement`, the task DAG runs in **waves** (parallel tasks inside a wave).
 * **Conditional stages:** `clarify` only when high-impact assumptions are open; `codebase_analysis` only
   for brownfield.
+* **Execution on LangGraph:** `Engine.compile()` turns the stage graph into a LangGraph `StateGraph`:
+  one node per stage, a plain edge for a single dependency and a waiting edge (`add_edge([a, b, c], d)`)
+  for a join, so `release_readiness` fires only after all three branches finish. Branches in the same
+  super-step run in parallel. Gates, retries, fallbacks, approvals and fingerprints stay in the engine's
+  node wrapper; a node whose stage is not ready (failed dependency, safe stop, pending re-plan) is a
+  no-op and its stage stays `pending`. Persistence and resume still use `runs/<id>/state.json`, because
+  fingerprint-based reuse is finer-grained than replaying a checkpoint.
 * **Runtime graph changes:** the planner can insert `change_review` (protected paths / high risk) and
-  `threat_model` (security-sensitive requirement). Insertions are validated (no cycles) and audited.
+  `threat_model` (security-sensitive requirement). Insertions are validated (no cycles) and audited. On LangGraph this is a recompile: the current
+  super-step finishes, the stage is spliced in, the graph is recompiled and invoked again, and stages that
+  already finished are passed through without re-running.
+* **Tracing:** with Langfuse configured, each run is one trace: a `run-sdlc-pipeline` agent root, one
+  `<stage>-agent` observation per LangGraph node, and each model call as a generation under its stage, with
+  secrets masked before export (see README, "Tracing with Langfuse"). Node names carry the `-agent` suffix so
+  Langfuse's LangChain handler types them as agents.
 
 ## 3. What happens inside one stage
 

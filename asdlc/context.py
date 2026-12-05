@@ -94,6 +94,10 @@ class RunContext:
         with self._lock:
             self._pending_inserts.append({"name": name, "after": after, "before": before, "reason": reason})
 
+    def has_pending_inserts(self) -> bool:
+        with self._lock:
+            return bool(self._pending_inserts)
+
     def take_pending_inserts(self) -> list[dict]:
         with self._lock:
             pending, self._pending_inserts = self._pending_inserts, []
