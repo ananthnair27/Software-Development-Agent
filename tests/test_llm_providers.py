@@ -111,7 +111,7 @@ class LangfuseGatewayProviderTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {**self.ENV, "OPENAI_MODEL": "gpt-9"}):
             p = llm.LangfuseGatewayProvider.from_env()
         with mock.patch("httpx.get", return_value=http_response(200, self.MODELS)):
-            with self.assertRaisesRegex(StageError, r"model 'gpt-9' is not enabled on the gateway\. Set "
+            with self.assertRaisesRegex(StageError, r"model 'gpt-9' is not offered to this key by the gateway .*\. Set "
                                                     r"LANGFUSE_GATEWAY_MODEL to one of: openai-prod:gpt-6.2-sol, "
                                                     r"openai-prod:gpt-6-luna"):
                 p.generate("planner", {}, None)

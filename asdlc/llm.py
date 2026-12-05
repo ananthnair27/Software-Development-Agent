@@ -266,7 +266,9 @@ class LangfuseGatewayProvider(OpenAIProvider):
             matches = [i for i in ids if i == self.model or i.split(":", 1)[-1] == self.model]
             if len(matches) != 1:
                 offered = ", ".join(ids[:25]) or "none (add an OPENAI connection and enable models in Langfuse)"
-                why = "matches several gateway models" if matches else "is not enabled on the gateway"
+                why = "matches several gateway models" if matches else (
+                    "is not offered to this key by the gateway (check the model is under Connections & Models and "
+                    "allowed by the access policy, e.g. 'Only allow models with a price')")
                 raise StageError(f"{self.name}: model '{self.model}' {why}. Set LANGFUSE_GATEWAY_MODEL to one of: "
                                  f"{offered}")
             from langchain_openai import ChatOpenAI

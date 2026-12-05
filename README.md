@@ -444,7 +444,8 @@ Gateway model IDs look like `<connection>:<model>` (e.g. `openai-prod:gpt-6.2-so
 the gateway offers. HTTP errors name the URL that was called, the response body and the `langfuse-request-id`.
 
 Setup in Langfuse: under **AI Gateway -> Connections & Models**, add an `OPENAI` connection with your OpenAI key
-and make sure the model you want is listed under **Models**; under **AI Gateway -> Gateway keys**, create the key.
+and make sure the model you want is listed under **Models** and allowed by the access policy (with
+"Only allow models with a price" on, models without a price are blocked); under **AI Gateway -> Gateway keys**, create the key.
 A key only works on its own region's host (US: `gateway.us.cloud.langfuse.com`, EU: `gateway.cloud.langfuse.com`).
 Check it with:
 
