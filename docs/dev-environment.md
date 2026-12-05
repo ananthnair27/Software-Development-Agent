@@ -52,10 +52,10 @@ choose **Require approval for all outside collaborators** → Save.
 - **Deployment branches and tags** → *Selected branches and tags* → add `main`.
 - Optional: **Required reviewers** → add yourself if you want to click "Approve" before each deploy.
 - Optional **Environment secrets** (only if you want GitHub to hold them; otherwise use step 6):
-  `OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`,
+  `LANGFUSE_GATEWAY_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT`,
   `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`.
-- Optional **Environment variables**: `DEV_LLM` = `openai` or `azure` to make the deploy's smoke run use
-  OpenAI or Azure OpenAI (default `offline`), `OPENAI_MODEL`, `OPENAI_BASE_URL`, `SHORTENER_PORT`
+- Optional **Environment variables**: `DEV_LLM` = `gateway`, `openai` or `azure` to make the deploy's smoke run use
+  a real model (default `offline`), `LANGFUSE_GATEWAY_HOST`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `SHORTENER_PORT`
   (default `8080`), `LANGFUSE_BASE_URL`.
 
 ### 4. Install Python 3.11+ on the Mac

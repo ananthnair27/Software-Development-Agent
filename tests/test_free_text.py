@@ -16,7 +16,8 @@ from asdlc.context import TransientError
 
 ROOT = Path(__file__).resolve().parent.parent
 FAKE_ENV = {"AZURE_OPENAI_ENDPOINT": "https://fake.example", "AZURE_OPENAI_API_KEY": "fake",
-            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment", "OPENAI_API_KEY": "fake"}
+            "AZURE_OPENAI_DEPLOYMENT": "fake-deployment", "OPENAI_API_KEY": "fake",
+            "LANGFUSE_GATEWAY_HOST": "https://gateway.example", "LANGFUSE_GATEWAY_KEY": "fake"}
 NO_ENV = {k: "" for k in FAKE_ENV}
 REQUIREMENT = "Add a NOTES.md file that explains how short codes are generated."
 
@@ -97,6 +98,9 @@ class FreeTextValidationTests(unittest.TestCase):
             code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "openai")
             self.assertEqual(code, 2)
             self.assertIn("OPENAI_API_KEY", out)
+            code, out = run_cli("run", "--requirement", REQUIREMENT, "--llm", "gateway")
+            self.assertEqual(code, 2)
+            self.assertIn("LANGFUSE_GATEWAY_HOST, LANGFUSE_GATEWAY_KEY", out)
             with self.assertRaisesRegex(SystemExit, "OPENAI_API_KEY"):   # scenarios too: no silent offline run
                 cli.build_llm("openai", cli.load_playbook("greenfield"), None)
 
@@ -133,6 +137,9 @@ class FreeTextRunTests(unittest.TestCase):
 
     def test_free_text_run_with_openai_is_governed_end_to_end(self):
         self._governed_run("openai", cli.OpenAIProvider)
+
+    def test_free_text_run_through_the_langfuse_gateway_is_governed_end_to_end(self):
+        self._governed_run("gateway", cli.LangfuseGatewayProvider)
 
     def test_free_text_run_with_azure_is_governed_end_to_end(self):
         self._governed_run("azure", cli.AzureOpenAIProvider)

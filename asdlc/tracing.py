@@ -13,6 +13,7 @@ so dashboards and evaluators can rely on them; dynamic values live in metadata):
         intake-agent, ...             agent       one per SDLC stage (LangGraph node); stage result in metadata
           generate-<role>             chain       one model request: retries, circuit breaker, fallback
             call-openai               generation  ChatOpenAI (--llm openai): messages, model, token usage, cost
+            call-langfuse-gateway     generation  ChatOpenAI at the Langfuse AI Gateway (--llm gateway): same
             call-azure-openai         generation  AzureChatOpenAI (--llm azure): same
             replay-playbook           generation  offline mode: the reviewed response that was replayed
             retry-llm-call            event       one per transient failure

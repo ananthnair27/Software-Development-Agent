@@ -46,6 +46,8 @@ jobs:
         env:
           # Optional. Values set as "dev" Environment secrets win; anything left empty falls back to
           # ~/asdlc-dev/.env on the Dev machine. Nothing is ever written to the repository.
+          LANGFUSE_GATEWAY_KEY: ${{ secrets.LANGFUSE_GATEWAY_KEY }}
+          LANGFUSE_GATEWAY_HOST: ${{ vars.LANGFUSE_GATEWAY_HOST }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
@@ -55,7 +57,7 @@ jobs:
           LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
           LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
           LANGFUSE_BASE_URL: ${{ vars.LANGFUSE_BASE_URL }}
-          DEV_LLM: ${{ vars.DEV_LLM }}               # offline (default), openai or azure
+          DEV_LLM: ${{ vars.DEV_LLM }}               # offline (default), gateway, openai or azure
           SHORTENER_PORT: ${{ vars.SHORTENER_PORT }} # default 8080
           DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
