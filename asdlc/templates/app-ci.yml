@@ -1,0 +1,50 @@
+# CI for the app, added by the ASDLC orchestrator's seed pull request.
+# Runs on every pull request (including the orchestrator's agent/<run-id> pull requests) and on pushes to main.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies (if any)
+        run: if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: Unit tests
+        run: python -m unittest discover -s tests/unit -t . -v
+      - name: Integration tests
+        run: python -m unittest discover -s tests/integration -t . -v
+
+  static-checks:
+    name: Lint and static security checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff bandit
+      - name: Ruff (real-bug rules)
+        run: ruff check . --select E9,F63,F7,F82 --output-format=github
+      - name: Bandit (medium and high severity)
+        run: bandit -r . -x ./tests -ll

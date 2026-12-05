@@ -3,7 +3,8 @@
   python -m asdlc run <scenario> [--workspace DIR] [--approvals FILE] [--interactive]
                                  [--answers FILE] [--fault KIND] [--llm offline|gateway|openai|azure]
   python -m asdlc run --requirement TEXT --llm gateway|openai|azure [--workspace DIR] ...   # free-text requirement
-  python -m asdlc run ... --publish     # after release approval: push agent/<run-id> and open a PR on GitHub
+  python -m asdlc run ... --publish [--app-repo OWNER/NAME]  # after release approval: branch + PR on GitHub
+  python -m asdlc seed-app-repo [--app-repo OWNER/NAME]       # one-time: fill an empty app repo (via a PR)
   python -m asdlc ui [--port 8765]                       # local web UI on 127.0.0.1
   python -m asdlc approve <run_id> <checkpoint> --by NAME [--deny] [--note TEXT]
   python -m asdlc resume  <run_id> [--answers FILE]      # continue after safe stop / re-plan
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +30,7 @@ from . import tracing
 from .agents.release import write_summary
 from .approvals import ApprovalGateway
 from .audit import AuditLog
-from .context import RunContext
+from .context import RunContext, TransientError
 from .engine import Engine
 from .llm import (AzureOpenAIProvider, LangfuseGatewayProvider, OpenAIProvider, OutageProvider, PlaybookProvider,
                   ResilientLLM)
@@ -169,7 +171,7 @@ def _print_result(run_id, status, engine, ctx, summary_path, history) -> None:
         print(f"  trace:   {urls[-1]}")
     pr = ctx.output("publish")
     if pr.get("url"):
-        print(f"  pull request: {pr['url']}  (branch {pr['branch']} -> {pr['base']})")
+        print(f"  pull request: {pr['url']}  ({pr.get('repository', '')} {pr['branch']} -> {pr['base']})")
     elif ctx.options.get("publish") and engine.status.get("publish") == "failed":
         print("  pull request: not opened, see the publish stage error above; fix it and resume the run")
     print(f"  history: {history}")
@@ -195,6 +197,8 @@ def main(argv=None) -> int:
     r.add_argument("--publish", action="store_true",
                    help="after release approval, push the change on agent/<run-id> and open a pull request "
                         "(needs GITHUB_TOKEN or `gh auth login`)")
+    r.add_argument("--app-repo", help="GitHub repository for the app, owner/name (default: ASDLC_APP_REPO; "
+                                      "unset: this repository's workspace/)")
 
     for name in ("resume", "revise"):
         s = sub.add_parser(name)
@@ -213,6 +217,8 @@ def main(argv=None) -> int:
         sub.add_parser(name).add_argument("run_id")
     sub.add_parser("metrics")
     sub.add_parser("graph")
+    sd = sub.add_parser("seed-app-repo", help="one-time: seed an empty app repository with the URL shortener")
+    sd.add_argument("--app-repo", help="owner/name (default: ASDLC_APP_REPO)")
     u = sub.add_parser("ui", help="local web UI on 127.0.0.1")
     u.add_argument("--port", type=int, default=8765)
     u.add_argument("--no-browser", action="store_true", help="do not open a browser tab")
@@ -238,6 +244,7 @@ def main(argv=None) -> int:
         run_id = args.run_id or f"{args.scenario}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         opts = {"scenario": args.scenario, "workspace": str(Path(args.workspace).resolve()), "llm": args.llm,
                 "approvals": args.approvals, "fault": args.fault, "publish": args.publish,
+                "app_repo": (args.app_repo or os.environ.get("ASDLC_APP_REPO", "")).strip() or None,
                 "answers": json.loads(Path(args.answers).read_text()) if args.answers else {}}
         if args.scenario == CUSTOM:
             opts["requirement"] = requirement.strip()
@@ -260,6 +267,17 @@ def main(argv=None) -> int:
         (RUNS / args.run_id / "STOP").unlink(missing_ok=True)
         status = execute(args.run_id, opts, args.interactive)
         return 0 if status == "completed" else 2
+    if args.cmd == "seed-app-repo":
+        from .publish import PublishError, seed_app_repo
+        try:
+            out = seed_app_repo(args.app_repo)
+        except (PublishError, TransientError) as err:
+            raise SystemExit(f"seed failed: {err}") from None
+        if not out["seeded"]:
+            print(f"nothing to do: {out['reason']}")
+        else:
+            print(f"seed pull request {out['action']}: {out['url']}  (merge it, then start runs from {out['repository']})")
+        return 0
     if args.cmd == "approve":
         try:
             entry, status = record_decision(args.run_id, args.checkpoint, not args.deny, args.by, args.note)

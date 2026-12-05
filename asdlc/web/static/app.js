@@ -76,7 +76,8 @@ function refreshWorkspaceHint() {
   const v = $("workspace").value;
   const sc = mode() === "scenario" ? $("scenario").value : null;
   let text = "";
-  if (v === "shortener") text = "A fresh copy of the repository's workspace/ (the URL shortener). The original is not touched.";
+  if (v === "app") text = `A fresh copy of the app as it is on ${cfg.publish.base} of ${cfg.publish.repository}, so its pull request applies cleanly.`;
+  else if (v === "shortener") text = "A fresh copy of the repository's workspace/ (the URL shortener). The original is not touched.";
   else if (v === "empty") text = "A new empty folder: the agents build from scratch (greenfield).";
   else if (v.startsWith("run:")) text = "Changes the same folder that run used, so scenarios can build on each other.";
   if (sc === "greenfield" && v !== "empty") text += " Greenfield expects an empty folder.";
@@ -99,13 +100,23 @@ function refreshPublish() {
     hint.className = "hint warn";
     return;
   }
+  $("seed-box").hidden = !(pub.app_repo && !pub.seeded);
+  if (pub.app_repo && !pub.seeded) {
+    box.checked = false; box.disabled = true;
+    hint.textContent = `${pub.repository} has no app on ${pub.base} yet. Seed it once: this opens a pull request ` +
+      "that adds the URL shortener and a CI workflow. Merge it, then reload this page.";
+    hint.className = "hint warn";
+    return;
+  }
   box.disabled = false;
-  if (!publishTouched) box.checked = v !== "empty";
+  const publishable = pub.app_repo ? v === "app" || v.startsWith("run:") : v !== "empty";
+  if (!publishTouched) box.checked = publishable;
   let text = `After you approve the release, the agent commits its change on a new branch agent/<run id> in ` +
-    `${pub.repository}, pushes it with ${pub.credentials} and opens a pull request against ${pub.base}. ` +
-    "It never pushes to main; CI checks the pull request.";
-  if (v === "empty") {
-    text += " A run on an empty folder cannot be published: the change must start from the shortener on main.";
+    `${pub.repository} (${pub.path}), pushes it with ${pub.credentials} and opens a pull request against ` +
+    `${pub.base}. It never pushes to ${pub.base}; CI in that repository checks the pull request.`;
+  if (!publishable) {
+    text += pub.app_repo ? ` To publish, start from "Latest ${pub.base} of ${pub.repository}" so the change applies cleanly.`
+      : " A run on an empty folder cannot be published: the change must start from the shortener on main.";
     hint.className = "hint warn";
   }
   hint.textContent = text;
@@ -115,6 +126,8 @@ function fillWorkspaces() {
   const sel = $("workspace");
   const keep = sel.value;
   sel.replaceChildren();
+  const pub = cfg.publish || {};
+  if (pub.app_repo && pub.available && pub.seeded) sel.append(new Option(`Latest ${pub.base} of ${pub.repository}`, "app"));
   if (cfg.shortener_available) sel.append(new Option("Copy of the URL shortener (workspace/)", "shortener"));
   sel.append(new Option("New empty folder", "empty"));
   const seen = new Set();
@@ -145,6 +158,27 @@ async function startRun(ev) {
     $("form-error").textContent = e.message;
   } finally {
     refreshForm();
+  }
+}
+
+async function seedAppRepo() {
+  const out = $("seed-result");
+  $("seed").disabled = true;
+  out.textContent = "Seeding…";
+  try {
+    const r = await api("/api/app-repo/seed", {});
+    out.replaceChildren();
+    if (r.seeded) {
+      const a = el("a", "", `pull request #${r.number}`);
+      a.href = r.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      out.append("Opened ", a, ". Merge it on GitHub, then reload this page.");
+    } else {
+      out.textContent = `Nothing to do: ${r.reason}. Reload this page.`;
+    }
+  } catch (e) {
+    out.textContent = e.message;
+  } finally {
+    $("seed").disabled = false;
   }
 }
 
@@ -426,6 +460,7 @@ async function boot() {
   $("scenario").addEventListener("change", refreshForm);
   $("workspace").addEventListener("change", refreshWorkspaceHint);
   $("publish").addEventListener("change", () => { publishTouched = true; });
+  $("seed").addEventListener("click", seedAppRepo);
   $("run-form").addEventListener("submit", startRun);
   $("stop").addEventListener("click", () => control("stop"));
   $("resume").addEventListener("click", () => control("resume"));

@@ -81,10 +81,12 @@ class Fixture:
         self.ctx = self.make_ctx(self.ws)
 
         self.github = FakeGitHub()
+        self.remotes = {"demo": self.bare}
         self.patches = [mock.patch.object(publish, "REPO_ROOT", self.clone),
-                        mock.patch.object(publish, "push_url", lambda o, r: str(self.bare)),
+                        mock.patch.object(publish, "push_url", lambda o, r: str(self.remotes[r])),
                         mock.patch.object(publish, "make_client", lambda *a: self.github),
-                        mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN, "ASDLC_PUBLISH_BASE": ""})]
+                        mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN, "ASDLC_PUBLISH_BASE": "",
+                                                     "ASDLC_APP_REPO": ""})]
         for p in self.patches:
             p.start()
 
@@ -135,10 +137,11 @@ class PublishTests(Fixture, unittest.TestCase):
         for text in ("Add a /health endpoint", "unit tests: ran 12, failures 0", "approved by **alice**",
                      "https://cloud.langfuse.com/trace/abc", "`workspace/health.py` (added)"):
             self.assertIn(text, pr["body"])
-        # the person's checkout is untouched: same branch, no leftover worktree or agent branch
+        # the person's checkout is untouched: same branch, no agent branch, no worktree
         self.assertEqual(sh("rev-parse", "--abbrev-ref", "HEAD", cwd=self.clone).strip(), "main")
         self.assertNotIn("agent/r1", sh("branch", "--list", cwd=self.clone))
         self.assertEqual(len(sh("worktree", "list", cwd=self.clone).splitlines()), 1)
+        self.assertEqual(sh("status", "--porcelain", cwd=self.clone), "")
         # audit + feed record the PR; the token is nowhere on disk
         events = AuditLog(self.run_dir / "audit.jsonl", "r1").events()
         opened = [e for e in events if e["type"] == "pr_opened"][0]
@@ -173,7 +176,7 @@ class PublishTests(Fixture, unittest.TestCase):
     def test_refuses_when_run_started_from_different_code_than_main(self):
         (self.run_dir / "snapshots" / "baseline" / "app.py").write_text("x = 99\n")   # not what main has
         (self.ws / "app.py").write_text("x = 100\n")
-        with self.assertRaisesRegex(StageError, "different version of workspace/ than main"):
+        with self.assertRaisesRegex(StageError, "different version of the app than acme/demo main"):
             publish.publish(self.ctx)
         self.assertNotIn("agent/r1", sh("branch", "--list", cwd=self.bare))
         self.assertEqual(self.github.created, [])
@@ -200,6 +203,77 @@ class PublishTests(Fixture, unittest.TestCase):
             with self.assertRaises(StageError) as err:
                 publish.publish(self.ctx)
         self.assertNotIn(TOKEN, str(err.exception))
+
+
+class AppRepoTests(Fixture, unittest.TestCase):
+    """A dedicated app repository (ASDLC_APP_REPO): the app sits at its root."""
+
+    def make_app_repo(self, seeded=True):
+        bare = self.tmp / "app.git"
+        sh("init", "--quiet", "--bare", str(bare), cwd=self.tmp)
+        self.remotes["URL_Shortner"] = bare
+        if seeded:
+            work = self.tmp / "app-work"
+            work.mkdir()
+            sh("init", "--quiet", cwd=work)
+            sh("checkout", "--quiet", "-b", "main", cwd=work)
+            (work / "app.py").write_text("x = 1\n")
+            sh("add", ".", cwd=work)
+            sh("commit", "--quiet", "-m", "app", cwd=work)
+            sh("push", "--quiet", str(bare), "main", cwd=work)
+        return bare
+
+    def test_publishes_to_the_app_repository_root(self):
+        bare = self.make_app_repo()
+        with mock.patch.dict(os.environ, {"ASDLC_APP_REPO": "https://github.com/ananthnair27/URL_Shortner.git"}):
+            out = publish.publish(self.ctx)
+        self.assertEqual(out["repository"], "ananthnair27/URL_Shortner")
+        files = sh("show", "--name-only", "--format=", "agent/r1", cwd=bare).split()
+        self.assertEqual(sorted(files), ["app.py", "health.py"])
+        self.assertIn("`health.py` (added)", self.github.created[0]["body"])
+        self.assertNotIn("agent/r1", sh("branch", "--list", cwd=self.bare))     # the orchestrator repo is untouched
+
+    def test_run_option_wins_over_environment(self):
+        self.make_app_repo()
+        self.ctx.options["app_repo"] = "ananthnair27/URL_Shortner"
+        with mock.patch.dict(os.environ, {"ASDLC_APP_REPO": "someone/else"}):
+            self.assertEqual(publish.publish(self.ctx)["repository"], "ananthnair27/URL_Shortner")
+
+    def test_unseeded_app_repository_is_refused_with_a_hint(self):
+        self.make_app_repo(seeded=False)
+        with mock.patch.dict(os.environ, {"ASDLC_APP_REPO": "ananthnair27/URL_Shortner"}):
+            with self.assertRaisesRegex(StageError, "has no main branch yet: seed it first"):
+                publish.publish(self.ctx)
+
+    def test_seed_empty_repository_then_runs_start_from_it(self):
+        bare = self.make_app_repo(seeded=False)
+        source = self.tmp / "seed-src"
+        shutil.copytree(self.clone / "workspace", source)
+        (source / "tests").mkdir()
+        (source / "tests" / "test_x.py").write_text("")
+        env = {"ASDLC_APP_REPO": "ananthnair27/URL_Shortner"}
+        with mock.patch.dict(os.environ, env):
+            self.assertFalse(publish.availability()["seeded"])
+            out = publish.seed_app_repo(source=source)
+        self.assertTrue(out["seeded"] and out["created_base"])
+        # main holds only the .gitignore; everything else is in the seed pull request
+        self.assertEqual(sh("ls-tree", "-r", "--name-only", "main", cwd=bare).split(), [".gitignore"])
+        seeded = sh("ls-tree", "-r", "--name-only", "agent/seed", cwd=bare).split()
+        self.assertEqual(sorted(seeded), [".github/workflows/ci.yml", ".gitignore", "app.py", "tests/test_x.py"])
+        self.assertEqual(self.github.created[0]["head"], "agent/seed")
+        # merge it (as the person would on GitHub); seeding again is a no-op; runs export main without .git
+        sh("update-ref", "refs/heads/main", "refs/heads/agent/seed", cwd=bare)
+        with mock.patch.dict(os.environ, env):
+            self.assertFalse(publish.seed_app_repo(source=source)["seeded"])
+            self.assertTrue(publish.availability()["seeded"])
+            dest = self.tmp / "exported"
+            publish.export_app(publish.resolve_target(), TOKEN, dest)
+        self.assertTrue((dest / "app.py").is_file())
+        self.assertFalse((dest / ".git").exists())
+
+    def test_seed_needs_an_app_repository(self):
+        with self.assertRaisesRegex(StageError, "set the app repository first"):
+            publish.seed_app_repo()
 
 
 class EndToEndTests(Fixture, unittest.TestCase):
@@ -256,6 +330,17 @@ class WebUITests(unittest.TestCase):
         self.assertIn("--publish", self.spawned[0])
         self.assertNotIn("--publish", self.spawned[1])
 
+    def test_app_workspace_is_a_copy_of_the_app_repository(self):
+        def fake_export(target, token, dest, base=None):
+            dest.mkdir(parents=True)
+            (dest / "app.py").write_text("x = 1\n")
+            self.assertEqual(target.slug, "ananthnair27/URL_Shortner")
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN, "ASDLC_APP_REPO": "ananthnair27/URL_Shortner"}), \
+                mock.patch.object(publish, "export_app", fake_export):
+            self.manager.start({"scenario": "brownfield", "workspace": "app", "publish": True})
+        ws = Path(self.spawned[0][self.spawned[0].index("--workspace") + 1])
+        self.assertTrue((ws / "app.py").is_file())
+
     def test_run_detail_shows_the_pull_request(self):
         run_dir = self.tmp / "runs" / "r9"
         run_dir.mkdir(parents=True)
@@ -272,11 +357,11 @@ class WebUITests(unittest.TestCase):
 
     def test_config_reports_availability_without_the_token(self):
         from asdlc.web.server import config
-        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN}), \
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN, "ASDLC_APP_REPO": ""}), \
                 mock.patch.object(publish, "git", return_value="https://github.com/acme/demo.git\n"):
             pub = config(self.manager)["publish"]
         self.assertEqual(pub, {"available": True, "credentials": "GITHUB_TOKEN", "repository": "acme/demo",
-                               "base": "main"})
+                               "base": "main", "app_repo": False, "path": "workspace/"})
         self.assertNotIn(TOKEN, json.dumps(pub))
 
 
@@ -301,6 +386,13 @@ class HelperTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN}):
                 result = verification.run_suite(Path(tmp), "unit")
         self.assertTrue(result["passed"], result["output"])
+
+    def test_parse_repo(self):
+        self.assertEqual(publish.parse_repo("ananthnair27/URL_Shortner"), ("ananthnair27", "URL_Shortner"))
+        self.assertEqual(publish.parse_repo("https://github.com/ananthnair27/URL_Shortner.git"),
+                         ("ananthnair27", "URL_Shortner"))
+        for bad in ("", "a/b/c", "../x", "owner/na me"):
+            self.assertIsNone(publish.parse_repo(bad), bad)
 
     def test_redact(self):
         self.assertEqual(publish.redact(f"fatal: bad {TOKEN}", TOKEN), "fatal: bad ***")

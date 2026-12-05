@@ -110,7 +110,7 @@ codebase_analysis ---------------------/                                        
 | `security_review` | Policy scan (security, compliance, supply chain) + compile check | no blocking findings |
 | `docs` | README / CHANGELOG + OpenAPI-vs-code drift check | API contract in sync |
 | `release_readiness` | Aggregate evidence into a checklist and engineering summary | human: `release` |
-| `publish` *(only with `--publish`)* | Commit the approved change on `agent/<run-id>`, push it and open a pull request against `main` | release approved; see [Publishing to GitHub](#publishing-to-github-pull-requests) |
+| `publish` *(only with `--publish`)* | Commit the approved change on `agent/<run-id>` in the app repository, push it and open a pull request against `main` | release approved; see [Publishing to GitHub](#publishing-to-github-pull-requests) |
 
 ### What happens on failure
 
@@ -158,7 +158,7 @@ codebase_analysis ---------------------/                                        
 | File | Purpose |
 |---|---|
 | `__init__.py`, `__main__.py` | Package metadata (`__version__`); makes `python -m asdlc` call the CLI. |
-| `cli.py` | Command line interface: `run` (a scenario or `--requirement`), `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid), `ui`. Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
+| `cli.py` | Command line interface: `run` (a scenario or `--requirement`), `approve`, `resume`, `revise`, `stop`, `status`, `verify-audit`, `metrics`, `graph` (Mermaid), `ui`, `seed-app-repo`. Loads the scenario playbook, policy and LLM provider and wires them into the engine. |
 | `web/` | Local web UI (`python -m asdlc ui`): `server.py` (standard-library HTTP server and JSON API on 127.0.0.1), `activity.py` (audit events as readable lines, streamed with Server-Sent Events) and `static/` (one HTML page, CSS, plain JS). |
 | `engine.py` | The stateful engine, compiled to a LangGraph `StateGraph`: schedules stages from the dependency graph, runs independent ones in parallel, enforces entry/exit gates, retries, fallback, rollback, safe stop, resume and runtime stage insertion. Persists state to `runs/<id>/state.json`. |
 | `graph.py` | Data model for the stage graph (`Stage`, `Gate`, `Graph`) with validation and cycle checks, plus `task_dag` for turning plan tasks into parallel waves (adds edges when two tasks touch the same file). |
@@ -171,7 +171,7 @@ codebase_analysis ---------------------/                                        
 | `audit.py` | Append-only, hash-chained audit log (`runs/<id>/audit.jsonl`). Editing or deleting any line breaks the chain; `verify()` reports the first bad record. |
 | `metrics.py` | Reliability metrics per run and across runs: success rate, retry and rollback frequency, MTTR, stage latency. |
 | `workspace.py` | Applies validated edit sets to the workspace, snapshots it and restores it on rollback. Agents return edits as data; only this module writes files. |
-| `publish.py` | The `publish` stage: checks the release approval and the change set, commits in a temporary git worktree on `agent/<run-id>`, pushes, and opens (or updates) the pull request through the GitHub REST API. |
+| `publish.py` | The `publish` stage: checks the release approval and the change set, commits in a temporary clone of the app repository (`ASDLC_APP_REPO`) on `agent/<run-id>`, pushes, and opens (or updates) the pull request through the GitHub REST API. Also `seed-app-repo` for an empty app repository. `templates/app-ci.yml` is the CI workflow the seed adds. |
 | `tracing.py` | Optional Langfuse tracing (off unless keys are set): trace/span naming, tags, levels, scores, secret masking and noise filtering. |
 
 ### `asdlc/agents/` - one module per SDLC role
@@ -535,25 +535,46 @@ The hash-chained `runs/<id>/audit.jsonl` remains the system of record for approv
 ## Publishing to GitHub (pull requests)
 
 With `--publish` (CLI) or the GitHub box in the web UI, a run that passes every gate and gets a human
-**release approval** goes one step further: it opens a pull request with its change, and CI on GitHub checks
-that change independently, before anyone merges it.
+**release approval** goes one step further: it opens a pull request with its change, and CI in the app's
+repository checks that change independently, before anyone merges it.
+
+**Where it goes.** The app has its own repository, set with `ASDLC_APP_REPO=owner/name` in `.env` (here
+`ananthnair27/URL_Shortner`) or `--app-repo` on the command line. The app sits at that repository's root
+(`workspace/` here maps to `/` there). Without an app repository, runs publish into this repository's
+`workspace/` instead.
+
+**One-time setup**
+
+1. Create a token (below) and put it in `.env` with `ASDLC_APP_REPO`, then `set -a; source .env; set +a`.
+2. Seed the empty app repository once: `python -m asdlc seed-app-repo`, or **Seed the app repository** in the UI.
+   Because a pull request needs a base branch, this creates `main` with a single `.gitignore` commit (the only
+   push to `main` this tool ever makes, and only while the repository has no branches). It then opens a pull
+   request on `agent/seed` with the URL shortener from `workspace/` and a CI workflow
+   (`.github/workflows/ci.yml`: unit and integration tests, Ruff, Bandit).
+3. Merge that pull request on GitHub.
+
+**Each run**
 
 ```bash
+python -m asdlc ui        # Workspace: "Latest main of <app repo>", GitHub box ticked
+# or
 python -m asdlc run --requirement "Add GET /api/v1/links ..." --llm gateway --workspace /tmp/ws --publish
 python -m asdlc resume <run-id> --publish     # publish a run that finished without it
 ```
+
+In the UI, pick the workspace **Latest main of `<app repo>`**: the run starts from a fresh copy of the app as it is
+on `main` there, so its pull request applies cleanly.
 
 What the `publish` stage does:
 
 1. Checks that the release was approved by a human (entry gate `release_approved`).
 2. Works out the change: the run's baseline snapshot versus its final workspace (generated files such as
    `__pycache__` and `*.db` are ignored).
-3. Refuses if the baseline is not identical to `workspace/` on `main` (the change was made against other code:
-   start the run on a fresh copy of the shortener, or merge the earlier agent PR first), or if any changed file
-   was not written by the agents (for example a hand edit made while the run waited for approval).
-4. In a temporary `git worktree` on the latest `main`, copies the changed files into `workspace/`, commits on
-   `agent/<run-id>` and pushes that branch. Your checkout, its branch and its uncommitted files are not touched,
-   and the agent never pushes to `main`.
+3. Refuses if the baseline is not identical to the app on `main` (the change was made against other code:
+   start from the latest `main`, or merge the earlier agent PR first), or if any changed file was not written
+   by the agents (for example a hand edit made while the run waited for approval).
+4. In a temporary clone of the latest `main`, copies the changed files, commits on `agent/<run-id>` and pushes
+   that branch. Your own checkouts are never touched, and the agent never pushes to `main`.
 5. Opens a pull request against `main` (or updates the open one for that branch). The body holds the
    requirement, the interpretation, the tasks and files, test and security results, the release checklist, who
    approved it, the run id and the Langfuse trace link. When the run finishes, the engineering summary is added
@@ -567,22 +588,23 @@ and the workspace is kept as it is; fix the cause and **Resume** the run (or `py
 **Credentials.** Either is enough; `GITHUB_TOKEN` wins when both are present.
 
 - `GITHUB_TOKEN` in your `.env`: a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new)
-  with *Repository access: only this repository* and the permissions *Contents: Read and write* and
-  *Pull requests: Read and write* (*Metadata: Read* is added automatically).
+  with *Repository access: Only select repositories* (the app repository) and the permissions *Contents* and
+  *Pull requests: Read and write*, plus *Workflows: Read and write* for the seed pull request (*Metadata: Read*
+  is added automatically).
 - or the GitHub CLI: `gh auth login` once; the stage uses `gh auth token`.
 
-The token goes to git through environment variables (an HTTP header), never on the command line or in
-`.git/config`, and is redacted from error messages. It is never written to the audit log, artifacts, state or
-Langfuse. The tests the agents write and run see no `GITHUB_TOKEN` / `GH_TOKEN` (they are removed from the
-test processes' environment). Run the UI or CLI from a git clone of this repository whose `origin` is on github.com. Set
-`ASDLC_PUBLISH_BASE` to target another base branch than `main`.
+The token is read from the environment only. It goes to git through environment variables (an HTTP header),
+never on the command line or in `.git/config`, and is redacted from error messages. It is never written to the
+audit log, artifacts, state or Langfuse. The tests the agents write and run see no `GITHUB_TOKEN` / `GH_TOKEN`
+(they are removed from the test processes' environment). Set `ASDLC_PUBLISH_BASE` to target another base branch
+than `main`.
 
 ---
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 102 tests
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 109 tests
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```

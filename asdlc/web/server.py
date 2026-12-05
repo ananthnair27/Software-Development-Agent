@@ -108,8 +108,19 @@ class RunManager:
         return rid
 
     def _prepare_workspace(self, choice: str, run_id: str) -> Path:
-        """'empty' -> new empty folder; 'shortener' -> copy of the repo's workspace/; 'run:<id>' -> reuse it."""
+        """'app' -> the app repository's latest main; 'empty' -> new empty folder;
+        'shortener' -> copy of the repo's workspace/; 'run:<id>' -> reuse it."""
         target = self.workspaces / run_id
+        if choice == "app":
+            try:
+                pub = publish.resolve_target(None)
+                token, how = publish.resolve_token()
+                if not token:
+                    raise ApiError(400, f"cannot read the app repository: {how}")
+                publish.export_app(pub, token, target)
+            except (publish.PublishError, publish.TransientError) as err:
+                raise ApiError(400, f"cannot copy the app repository: {err}") from None
+            return target
         if choice == "empty":
             target.mkdir(parents=True, exist_ok=False)
             return target
@@ -128,7 +139,7 @@ class RunManager:
             if not ws.is_dir():
                 raise ApiError(400, f"the workspace of run {other} no longer exists")
             return ws
-        raise ApiError(400, "workspace must be 'empty', 'shortener' or 'run:<run id>'")
+        raise ApiError(400, "workspace must be 'app', 'empty', 'shortener' or 'run:<run id>'")
 
     def start(self, body: dict) -> str:
         requirement = str(body.get("requirement") or "").strip()
@@ -361,7 +372,7 @@ def config(manager: RunManager) -> dict:
     return {"providers": providers,
             "langfuse": tracing.describe(), "langfuse_enabled": tracing.enabled(), "scenarios": scenarios,
             "shortener_available": (manager.root / "workspace").is_dir(), "active_run": manager.active(),
-            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS, "publish": publish.availability(manager.root)}
+            "max_requirement_chars": cli.MAX_REQUIREMENT_CHARS, "publish": publish.availability()}
 
 
 # ----------------------------------------------------------------------------- HTTP
@@ -496,6 +507,13 @@ def make_handler(manager: RunManager, port_ref: list[int]):
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "resume":
                 manager.resume(parts[2])
                 self._json(202, {"ok": True})
+            elif parts == ["api", "app-repo", "seed"]:
+                if manager.active():
+                    raise ApiError(409, "wait for the current run to stop first")
+                try:
+                    self._json(200, publish.seed_app_repo())
+                except (publish.PublishError, publish.TransientError) as err:
+                    raise ApiError(400, f"seed failed: {err}") from None
             elif len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "stop":
                 manager.stop(parts[2])
                 self._json(200, {"ok": True})
