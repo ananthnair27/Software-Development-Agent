@@ -1,0 +1,42 @@
+{
+  "version": "2026.12",
+  "owner": "platform-security@example.com",
+  "autonomy": {
+    "description": "Agents may read anything in the workspace, write only via validated edit sets, and never merge/deploy. High-impact actions need a named human approver.",
+    "agent_may": ["read workspace", "propose edits", "apply validated edits", "run tests", "write docs"],
+    "human_must_approve": ["requirements-assumptions", "high-risk-change", "release"],
+    "agent_never": ["push to main", "deploy", "change policy", "edit CI/CD", "add unapproved dependencies"]
+  },
+  "change_control": {
+    "protected_paths": ["shortener/storage.py", "shortener/config.py"],
+    "forbidden_paths": [".git/*", ".github/*", "policy/*", "*.pem", "*.key", ".env"],
+    "max_changed_lines_per_run": 900,
+    "max_files_per_run": 25
+  },
+  "dependency_allowlist": [],
+  "rules": [
+    {"id": "SEC-001", "category": "security", "severity": "block",
+     "pattern": "(?i)(api[_-]?key|secret|password|passwd|token)\\s*[:=]\\s*[\"'][A-Za-z0-9_\\-]{12,}[\"']",
+     "message": "hard-coded secret", "exclude": ["tests/*"]},
+    {"id": "SEC-002", "category": "security", "severity": "block",
+     "pattern": "-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----", "message": "private key material"},
+    {"id": "SEC-003", "category": "security", "severity": "block",
+     "pattern": "(?<![\\w.])(eval|exec)\\(", "message": "dynamic code execution (eval/exec)", "include": ["*.py"]},
+    {"id": "SEC-004", "category": "security", "severity": "block",
+     "pattern": "shell\\s*=\\s*True|os\\.system\\(", "message": "shell command execution", "include": ["*.py"]},
+    {"id": "SEC-005", "category": "security", "severity": "block",
+     "pattern": "\\.execute(script)?\\(\\s*f[\"']|\\.execute\\([^)]*[\"']\\s*%\\s|\\.execute\\([^)]*\\.format\\(",
+     "message": "SQL built with string formatting (injection risk): use parameters", "include": ["*.py"]},
+    {"id": "SEC-006", "category": "security", "severity": "block",
+     "pattern": "pickle\\.loads?\\(|yaml\\.load\\((?![^)]*SafeLoader)", "message": "unsafe deserialisation",
+     "include": ["*.py"]},
+    {"id": "SEC-007", "category": "security", "severity": "warn",
+     "pattern": "verify\\s*=\\s*False", "message": "TLS verification disabled", "include": ["*.py"]},
+    {"id": "CMP-001", "category": "compliance", "severity": "block",
+     "pattern": "(?i)\\b(client_ip|remote_addr|ip_address)\\s+TEXT", "message": "raw client IP must not be persisted (store a salted hash)",
+     "include": ["*.py"]},
+    {"id": "CMP-002", "category": "compliance", "severity": "warn",
+     "pattern": "(?i)log\\w*\\.(info|debug|warning)\\([^)]*(target_url|client_ip)",
+     "message": "possible PII / full URL in logs", "include": ["shortener/*.py"]}
+  ]
+}

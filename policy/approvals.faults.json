@@ -1,0 +1,4 @@
+{
+  "high-risk-change": {"decision": "approved", "approver": "demo-tech-lead", "note": "standing approval for fault-injection drills"},
+  "release": {"decision": "approved", "approver": "demo-release-manager", "note": "standing approval for fault-injection drills"}
+}
