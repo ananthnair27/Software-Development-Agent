@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.10" }
+          - { os: ubuntu-latest, python: "3.11" }   # minimum: langfuse 5.x needs 3.11
           - { os: ubuntu-latest, python: "3.13" }
           - { os: macos-latest, python: "3.12" }   # same OS as the Dev machine
     steps:

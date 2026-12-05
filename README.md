@@ -8,7 +8,7 @@ agentic SDLC: requirements -> design -> plan -> implementation -> tests -> secur
 The product built by the agents is a **URL shortener** (create / redirect / analytics / expiry / abuse protection).
 The interesting part is the **orchestrator** (`asdlc/`) that builds and changes it.
 
-## Quick start (Python 3.10+)
+## Quick start (Python 3.11+, required by Langfuse 5.x)
 
 ```bash
 pip install -r requirements.txt     # langgraph, langchain-openai, langfuse

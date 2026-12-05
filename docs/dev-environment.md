@@ -57,16 +57,16 @@ choose **Require approval for all outside collaborators** → Save.
 - Optional **Environment variables**: `DEV_LLM` = `azure` to make the deploy's smoke run use Azure OpenAI
   (default `offline`), `SHORTENER_PORT` (default `8080`), `LANGFUSE_BASE_URL`.
 
-### 4. Install Python 3.10+ on the Mac
+### 4. Install Python 3.11+ on the Mac
 
-macOS ships Python 3.9, which is too old. With Homebrew:
+macOS ships Python 3.9, which is too old (the orchestrator needs 3.11+ because of Langfuse 5.x). With Homebrew:
 
 ```bash
 brew install python@3.12
 python3.12 --version
 ```
 
-The deploy script finds `python3.13` / `3.12` / `3.11` / `3.10` on its own, including Homebrew's paths.
+The deploy script finds `python3.13` / `3.12` / `3.11` on its own, including Homebrew's paths.
 To force one, set `ASDLC_PYTHON=/path/to/python3` in `~/asdlc-dev/.env`.
 
 ### 5. Register the self-hosted runner
@@ -158,7 +158,7 @@ Set `ASDLC_DEV_HOME` (in the runner's `.env` file, `~/actions-runner/.env`) to m
 |---|---|
 | Deploy job stays "Queued" | The runner is offline: `cd ~/actions-runner && ./svc.sh status`, then `./svc.sh start`. Check it has the `asdlc-dev` label. |
 | Deploy to Dev never starts after a merge | `main` is not the default branch (step 1), or CI failed. |
-| "need Python 3.10+" | Step 4. If Python is installed somewhere unusual, put `ASDLC_PYTHON=/full/path` in `~/asdlc-dev/.env`. |
+| "need Python 3.11+" | Step 4. If Python is installed somewhere unusual, put `ASDLC_PYTHON=/full/path` in `~/asdlc-dev/.env`. |
 | "something else already answers on …:8080" | Another process holds the port. `lsof -i :8080`, or set `SHORTENER_PORT` as a `dev` Environment variable. |
 | "Branch main is not allowed to deploy to dev" | You ran the workflow from another branch; the `dev` Environment allows `main` only. |
 | gitleaks fails in CI | A key was committed. Rotate the key first, then remove it from history. Fake test keys go in `.gitleaks.toml`. |

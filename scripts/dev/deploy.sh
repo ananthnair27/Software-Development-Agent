@@ -14,7 +14,7 @@ SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPTS/../.." && pwd)"
 . "$SCRIPTS/common.sh"
 
-PY="$(find_python)" || die "need Python 3.10+ (brew install python@3.12, or set ASDLC_PYTHON)"
+PY="$(find_python)" || die "need Python 3.11+ (brew install python@3.12, or set ASDLC_PYTHON)"
 SHA="${DEPLOY_SHA:-$(git -C "$REPO" rev-parse HEAD)}"
 ID="$(date -u +%Y%m%d-%H%M%S)-${SHA:0:7}"
 REL="$RELEASES/$ID"

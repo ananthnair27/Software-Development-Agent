@@ -19,13 +19,13 @@ mkdir -p "$RELEASES" "$VENVS" "$DATA" "$LOGS" "$RUN"
 log() { printf '[dev] %s\n' "$*"; }
 die() { printf '[dev] ERROR: %s\n' "$*" >&2; exit 1; }
 
-# First Python >= 3.10 found. Set ASDLC_PYTHON to force one.
+# First Python >= 3.11 found (langfuse 5.x needs 3.11). Set ASDLC_PYTHON to force one.
 find_python() {
   local c
-  for c in "${ASDLC_PYTHON:-}" python3.13 python3.12 python3.11 python3.10 python3; do
+  for c in "${ASDLC_PYTHON:-}" python3.13 python3.12 python3.11 python3; do
     [ -n "$c" ] || continue
     command -v "$c" >/dev/null 2>&1 || continue
-    if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
       command -v "$c"; return 0
     fi
   done
