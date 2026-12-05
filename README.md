@@ -604,7 +604,9 @@ than `main`.
 ## Tests
 
 ```bash
-python -m unittest discover -s tests -t .                    # orchestrator and web UI: 109 tests
+
+python -m unittest discover -s tests -t .                    # orchestrator and web UI: 83 tests
+main
 cd workspace && python -m unittest discover -s tests -t .    # URL shortener: 34 tests
 python demo.py                                               # end-to-end, offline
 ```

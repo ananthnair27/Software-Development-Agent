@@ -95,6 +95,40 @@ class ScriptedModel:
         raise AssertionError(role)
 
 
+GOOD_DELETE = '''            cur = self._conn.execute("DELETE FROM links WHERE code = ?", (code,))
+        return cur.rowcount > 0'''
+# Ananth's second run: the model "cleaned up clicks too" and returned the rowcount of the wrong statement,
+# so deleting an existing link raised NotFound and the existing test_delete errored.
+BAD_DELETE = '''            self._conn.execute("DELETE FROM links WHERE code = ?", (code,))
+            cur = self._conn.execute("DELETE FROM clicks WHERE link_id NOT IN (SELECT id FROM links)")
+        return cur.rowcount > 0'''
+
+
+class StorageBugModel(ScriptedModel):
+    """Breaks storage.delete (a code bug, not a test bug); the repair round is shown the traceback."""
+
+    def generate(self, role, payload, ctx):
+        if role == "planner":
+            self.calls.append((role, payload))
+            return {"tasks": [{"id": "T1", "title": "Delete clicks with the link", "files": ["shortener/storage.py"],
+                               "risk": "low", "covers": ["FR-1"], "kind": "code"},
+                              {"id": "T2", "title": "Unit tests", "files": ["tests/unit/test_delete_link.py"],
+                               "risk": "low", "covers": ["FR-1"], "kind": "test"}]}
+        if role == "implementer":
+            self.calls.append((role, payload))
+            if payload["task"]["id"] == "T2":
+                return {"edits": [{"path": "tests/unit/test_delete_link.py", "op": "create",
+                                   "content": UNIT_TEST.replace(".status, 200)", ".status, 204)")}]}
+            return {"edits": [{"path": "shortener/storage.py", "op": "replace", "find": GOOD_DELETE,
+                               "content": BAD_DELETE}]}
+        if role == "repair":
+            self.calls.append((role, payload))
+            return {"explanation": "rowcount came from the clicks delete; use the links delete",
+                    "edits": [{"path": "shortener/storage.py", "op": "replace", "find": BAD_DELETE,
+                               "content": GOOD_DELETE}]}
+        return super().generate(role, payload, ctx)
+
+
 class RepairRunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -138,6 +172,26 @@ class RepairRunTests(unittest.TestCase):
         self.assertTrue(any(t.startswith("Repair round 1: model fixed 1 file(s)") for t in texts), texts)
         self.assertIn("Self-check passed after 1 repair round(s)", texts)
         self.assertIn(".status, 204)", (self.ws / "tests/unit/test_delete_link.py").read_text())
+
+    def test_code_bug_from_the_real_run_is_fed_back_with_its_traceback(self):
+        model = StorageBugModel()
+        code, out, state, feed = self._run(model)
+        # storage.py is a protected path: a human approves the high-risk change first, as in the real run
+        self.assertEqual(state["stages"]["change_review"]["status"], "awaiting_approval", out)
+        self.assertEqual(run_cli("approve", self.rid, "high-risk-change", "--by", "tester")[0], 0)
+        with mock.patch.dict(os.environ, FAKE_ENV), \
+                mock.patch.object(cli.LangfuseGatewayProvider, "from_env", return_value=model):
+            code, out = run_cli("resume", self.rid)
+        state = json.loads((ROOT / "runs" / self.rid / "state.json").read_text())
+        self.assertEqual(state["stages"]["release_readiness"]["status"], "awaiting_approval", out)
+        repairs = [p for r, p in model.calls if r == "repair"]
+        self.assertEqual(len(repairs), 1)
+        unit = next(p for p in repairs[0]["problems"] if p["check"] == "unit_tests")
+        self.assertIn("tests.unit.test_service.LinkServiceTests.test_delete", unit["failing_tests"])
+        self.assertIn("shortener.errors.NotFound", unit["output"])            # the same error Ananth saw
+        self.assertIn("shortener/service.py", unit["files"])                  # from the traceback
+        self.assertIn(BAD_DELETE, repairs[0]["files"]["shortener/storage.py"])  # changed file, not in traceback
+        self.assertIn(GOOD_DELETE, (self.ws / "shortener/storage.py").read_text())
 
     def test_repair_is_bounded_and_the_gate_names_the_failing_test(self):
         model = ScriptedModel(fixes=False)
